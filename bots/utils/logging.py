@@ -110,7 +110,7 @@ class BotsLogger:
             # Add additional data
             if data:
                 log_entry["data"] = data
-            return json.dumps(log_entry, ensure_ascii=False)
+            return json.dumps(log_entry, ensure_ascii=False, default=str)
         else:
             # Simple text format
             context_str = ""
@@ -122,7 +122,7 @@ class BotsLogger:
                 context_str = f" [{', '.join(context_parts)}]"
             data_str = ""
             if data:
-                data_str = f" | {json.dumps(data, ensure_ascii=False)}"
+                data_str = f" | {json.dumps(data, ensure_ascii=False, default=str)}"
             return f"[{timestamp}] {level.value} {category.value}{context_str}: {message}{data_str}"
 
     def _write_log(self, level: LogLevel, category: LogCategory, message: str, data: Optional[Dict[str, Any]] = None) -> None:

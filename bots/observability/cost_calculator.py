@@ -219,15 +219,17 @@ def calculate_cost(
     cache_cost = 0.0
     if cache_creation_tokens > 0 or cache_read_tokens > 0:
         discounts = get_provider_discounts(provider)
+        # cache_discount is the fraction SAVED on cached reads (0.90 = pay 10% of input)
         cache_discount = discounts.get("cache_discount", 0.9)  # Default 90% discount
+        cache_creation_premium = discounts.get("cache_creation_premium", 1.0)
 
         if cache_creation_tokens > 0:
-            # Cache creation costs same as regular input
-            cache_cost += (cache_creation_tokens / 1_000_000) * pricing["input"]
+            # Cache writes cost input price times the provider's premium (1.0 if none)
+            cache_cost += (cache_creation_tokens / 1_000_000) * pricing["input"] * cache_creation_premium
 
         if cache_read_tokens > 0:
-            # Cache reads get discount
-            cache_cost += (cache_read_tokens / 1_000_000) * pricing["input"] * cache_discount
+            # Cache reads pay only the part of the input price that isn't discounted
+            cache_cost += (cache_read_tokens / 1_000_000) * pricing["input"] * (1 - cache_discount)
 
     # Apply batch discount if applicable
     total_cost = input_cost + output_cost + cache_cost
