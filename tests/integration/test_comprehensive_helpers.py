@@ -122,7 +122,7 @@ def module_tool(input_text: str, multiplier: int = 2) -> str:
                 print(f"  Scenario: {scenario}")
                 try:
                     # Create bot and add tool
-                    bot = AnthropicBot(engine=Engines.CLAUDE_3_5_SONNET)
+                    bot = AnthropicBot(engine=Engines.CLAUDE45_SONNET)
                     if isinstance(test_case["source"], str):
                         bot.add_tool_from_file(test_case["source"])
                     else:

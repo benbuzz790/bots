@@ -183,7 +183,7 @@ class TestAnthropicBot(unittest.TestCase):
         """
         self.bot = AnthropicBot(
             api_key=None,
-            model_engine=Engines.CLAUDE35,
+            model_engine=Engines.CLAUDE45_HAIKU,
             max_tokens=100,
             temperature=0.7,
             name="TestAnthropicBot",

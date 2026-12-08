@@ -82,6 +82,9 @@ import pytest
 
 from bots import AnthropicBot
 
+# Builds real AnthropicBot instances, which need ANTHROPIC_API_KEY.
+pytestmark = pytest.mark.api
+
 
 def test_branch_self_powershell_bug():
     """

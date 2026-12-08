@@ -155,7 +155,10 @@ class TestTerminalToolsStateful(TestTerminalTools):
         )
         lines = actual_result.splitlines()
         content_lines = sum((1 for line in lines if line.startswith("Line")))
-        self.assertEqual(content_lines, 50, "Should have exactly 50 content lines")
+        # Piped commands get a "C:\path> command" header line, which counts toward the limit.
+        has_dir_header = bool(lines) and ">" in lines[0] and not lines[0].startswith("Line")
+        expected = 49 if has_dir_header else 50
+        self.assertEqual(content_lines, expected, f"Should have exactly {expected} content lines")
         self.assertTrue(any(("lines omitted" in line for line in lines)), "Should have truncation message")
         self.assertTrue(any(("Full output saved to" in line for line in lines)), "Should have file save message")
 
@@ -280,7 +283,8 @@ class TestTerminalToolsStateful(TestTerminalTools):
         result = self._collect_generator_output(execute_powershell(ps_script))
         lines = result.splitlines()
         actual_output = "\n".join(lines[1:]) if lines and ">" in lines[0] else result
-        self.assertEqual(self.normalize_text("utf8nobom"), self.normalize_text(actual_output))
+        # utf8NoBOM only exists on PowerShell 6+; Windows PowerShell 5.1 uses utf8.
+        self.assertIn(self.normalize_text(actual_output), {self.normalize_text("utf8nobom"), self.normalize_text("utf8")})
         test_string = "Test UTF8 String: ★ → ♠ ±"
         ps_script = f'Write-Output "{test_string}"'
         result = self._collect_generator_output(execute_powershell(ps_script))

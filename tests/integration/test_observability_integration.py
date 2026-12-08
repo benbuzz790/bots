@@ -139,7 +139,7 @@ class TestObservabilityIntegration(unittest.TestCase):
         mock_client.chat.completions.create.return_value = mock_response
 
         # Create bot
-        bot = ChatGPT_Bot(model_engine="gpt-3.5-turbo", enable_tracing=True, autosave=False)
+        bot = ChatGPT_Bot(model_engine="gpt-4o-mini", enable_tracing=True, autosave=False)
 
         # Make a request
         response = bot.respond("Hello")
@@ -225,9 +225,7 @@ class TestObservabilityIntegration(unittest.TestCase):
                 callback_log.append(("tool_complete", tool_name))
 
         # Create bot with custom callbacks
-        bot = AnthropicBot(
-            api_key="test-key", model_engine=Engines.CLAUDE_3_5_SONNET, autosave=False, callbacks=TestCallbacks()
-        )
+        bot = AnthropicBot(api_key="test-key", model_engine=Engines.CLAUDE45_SONNET, autosave=False, callbacks=TestCallbacks())
 
         # Mock the mailbox
         mock_mailbox = MagicMock()
