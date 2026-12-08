@@ -12,12 +12,11 @@ import textwrap
 import types
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from enum import Enum
 from types import ModuleType
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 
-from bots.utils.helpers import _py_ast_to_source, formatted_datetime
 from bots.foundation.models import Engines, Model, ModelResolutionError, allow_retired_models, resolve_model  # noqa: F401
+from bots.utils.helpers import _py_ast_to_source, formatted_datetime
 
 # Module-level logger
 logger = logging.getLogger(__name__)
@@ -2931,7 +2930,7 @@ class Bot(ABC):
         name: str,
         role: str,
         role_description: str,
-        conversation: Optional[ConversationNode] = ConversationNode._create_empty(),
+        conversation: Optional[ConversationNode] = None,
         tool_handler: Optional[ToolHandler] = None,
         mailbox: Optional[Mailbox] = None,
         autosave: bool = True,
@@ -2963,7 +2962,8 @@ class Bot(ABC):
         self.temperature = temperature
         self.role = role
         self.role_description = role_description
-        self.conversation: ConversationNode = conversation
+        # A fresh root per bot: a shared default node would leak replies between bots
+        self.conversation: ConversationNode = conversation if conversation is not None else ConversationNode._create_empty()
         self.system_message = ""
         self.tool_handler = tool_handler
         self.mailbox = mailbox
@@ -3693,6 +3693,10 @@ class Bot(ABC):
             new_bot.mailbox = mailbox_class()
         else:
             new_bot.mailbox = None
+
+        # The rebuilt tool handler must point at the copy, so tools get `_bot` and callbacks
+        if getattr(new_bot, "tool_handler", None) is not None:
+            new_bot.tool_handler.bot = new_bot
 
         return new_bot
 

@@ -308,6 +308,9 @@ class OpenAIMailbox(Mailbox):
         client (OpenAI): Initialized OpenAI client instance for API calls
     """
 
+    # Upper bound on tool-call rounds handled inside one process_response call.
+    MAX_TOOL_ROUNDS = 25
+
     def __init__(self, api_key: Optional[str] = None):
         """Initialize OpenAI API client.
         Use when you need to create a new OpenAI API communication channel.
@@ -380,22 +383,19 @@ class OpenAIMailbox(Mailbox):
         try:
             api_start_time = time.time()
 
+            # max_tokens is deprecated and rejected by reasoning models;
+            # max_completion_tokens is accepted by all chat models.
+            create_kwargs: Dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "max_completion_tokens": max_tokens,
+            }
+            if getattr(model, "supports_temperature", True):
+                create_kwargs["temperature"] = temperature
             if tools:
-                response = self.client.chat.completions.create(
-                    model=model,
-                    messages=messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    tools=tools,
-                    tool_choice="auto",
-                )
-            else:
-                response = self.client.chat.completions.create(
-                    model=model,
-                    messages=messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                )
+                create_kwargs["tools"] = tools
+                create_kwargs["tool_choice"] = "auto"
+            response = self.client.chat.completions.create(**create_kwargs)
             try:
                 self._log_message(
                     json.dumps({"response": response.model_dump()}, indent=2),
@@ -481,14 +481,24 @@ class OpenAIMailbox(Mailbox):
                 - Additional metadata dictionary (Dict[str, Any])
         """
         message: ChatCompletionMessage = response.choices[0].message
-        if not message.tool_calls:  # base case
-            return (message.content or "~", message.role, {})
-        while message.tool_calls:  # recursive case
+        rounds = 0
+        while message.tool_calls:
+            if rounds >= self.MAX_TOOL_ROUNDS:
+                # Leave this response's requests in the handler: Bot._cvsn_respond
+                # records and executes them once, then the turn ends.
+                bot.tool_handler.extract_requests(response)
+                logger.warning(f"OpenAI tool-call round limit ({self.MAX_TOOL_ROUNDS}) reached; stopping.")
+                break
+            # Re-extract every round: the handler is cleared after each one.
+            bot.tool_handler.extract_requests(response)
             bot.conversation = bot.conversation._add_reply(role="assistant", content=message.content or "~")
             bot.conversation._add_tool_calls(calls=bot.tool_handler.requests)
             bot.conversation._add_tool_results(results=bot.tool_handler.exec_requests())
             bot.tool_handler.clear()
-            return self.process_response(bot.mailbox.send_message(bot), bot)
+            response = bot.mailbox.send_message(bot)
+            message = response.choices[0].message
+            rounds += 1
+        return (message.content or "~", message.role, {})
 
 
 pass  # Record API call metrics
@@ -589,7 +599,7 @@ class ChatGPT_Bot(Bot):
             role_description=role_description,
             tool_handler=OpenAIToolHandler(),
             conversation=OpenAINode._create_empty(OpenAINode),
-            mailbox=OpenAIMailbox(),
+            mailbox=OpenAIMailbox(api_key=api_key),
             autosave=autosave,
             enable_tracing=enable_tracing,
             callbacks=callbacks,

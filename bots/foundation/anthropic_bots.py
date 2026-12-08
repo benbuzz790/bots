@@ -75,6 +75,23 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504, 529}
+
+
+def _is_transient_api_error(error: BaseException) -> bool:
+    """Return True for API errors that may succeed on retry.
+
+    Rate limits, overloaded (529) and 5xx responses, and connection failures are
+    transient. Bad requests, auth and not-found errors, and plain Python
+    exceptions are not, and are raised straight away.
+    """
+    if isinstance(error, (anthropic.RateLimitError, anthropic.InternalServerError, anthropic.APIConnectionError)):
+        return True
+    if isinstance(error, anthropic.APIStatusError):
+        return getattr(error, "status_code", None) in _RETRYABLE_STATUS_CODES
+    return False
+
+
 class AnthropicNode(ConversationNode):
     """A conversation node implementation specific to Anthropic's API
     requirements.
@@ -136,7 +153,9 @@ class AnthropicNode(ConversationNode):
             # node._sync_tool_context() Don't sync here either
             if not node._is_empty():
                 entry = {"role": node.role}
-                content_list = [{"type": "text", "text": node.content}]
+                # The API rejects empty or whitespace-only text blocks.
+                has_text = bool(node.content and node.content.strip())
+                content_list = [{"type": "text", "text": node.content}] if has_text else []
                 if node.tool_calls:
                     for call in node.tool_calls:
                         sub_entry = {"type": "tool_use", **call}
@@ -145,6 +164,9 @@ class AnthropicNode(ConversationNode):
                     for result in node.tool_results:
                         sub_entry = {"type": "tool_result", **result}
                         content_list.insert(0, sub_entry)
+                if not content_list:
+                    # A message needs at least one block; "~" is the placeholder used elsewhere.
+                    content_list = [{"type": "text", "text": "~"}]
                 entry["content"] = content_list
                 conversation_dict = [entry] + conversation_dict
             node = node.parent
@@ -241,10 +263,15 @@ class AnthropicToolHandler(ToolHandler):
         Returns:
             Dictionary containing the response in Anthropic's expected format
         """
+        # The API accepts a string or a list of content blocks; anything else is a 400.
+        content: Any = tool_output_kwargs
+        is_block_list = isinstance(content, list) and content and all(isinstance(b, dict) and "type" in b for b in content)
+        if not isinstance(content, str) and not is_block_list:
+            content = str(content)
         response: Dict[str, Any] = {
             "type": "tool_result",
             "tool_use_id": request.get("id", "unknown id"),
-            "content": tool_output_kwargs,
+            "content": content,
         }
         return response
 
@@ -403,13 +430,13 @@ class AnthropicMailbox(Mailbox):
                     if METRICS_AVAILABLE and hasattr(response, "usage"):
                         try:
                             # Extract cache tokens if present
-                            cache_creation_tokens = getattr(response.usage, "cache_creation_input_tokens", 0)
-                            cache_read_tokens = getattr(response.usage, "cache_read_input_tokens", 0)
-                            # Total input tokens = regular + cache creation + cache read
-                            total_input_tokens = response.usage.input_tokens + cache_creation_tokens + cache_read_tokens
-                            # Record token usage with total input tokens
+                            cache_creation_tokens = getattr(response.usage, "cache_creation_input_tokens", 0) or 0
+                            cache_read_tokens = getattr(response.usage, "cache_read_input_tokens", 0) or 0
+                            # usage.input_tokens is the uncached part only. Consumers add
+                            # cached_tokens on top (total = input + output + cached), so
+                            # recording cache tokens in both would count them twice.
                             metrics.record_tokens(
-                                total_input_tokens,
+                                response.usage.input_tokens,
                                 response.usage.output_tokens,
                                 provider="anthropic",
                                 model=bot.model_engine.value,
@@ -477,7 +504,17 @@ class AnthropicMailbox(Mailbox):
                         raise
 
                 except Exception as e:
-                    # Handle other API errors with exponential backoff
+                    # Only transient errors (rate limits, overload, 5xx, connection) are
+                    # worth retrying; a bad request or auth error fails the same way again.
+                    if not _is_transient_api_error(e):
+                        logger.exception(
+                            "Non-retryable API error",
+                            extra={"error_type": e.__class__.__name__, "provider": "anthropic"},
+                        )
+                        if span:
+                            span.record_exception(e)
+                        raise
+                    # Handle transient API errors with exponential backoff
                     if attempt >= max_retries - 1:
                         # Last attempt - log and raise
                         logger.exception(
@@ -693,6 +730,10 @@ class AnthropicBot(Bot):
 #     #     }
 
 
+# Anthropic content block types used for tool calls and their results.
+TOOL_BLOCK_TYPES = ("tool_use", "tool_result")
+
+
 class CacheController:
     """Manages cache control directives in Anthropic message histories.
 
@@ -773,62 +814,37 @@ class CacheController:
         """
         if position >= len(messages):
             return position
-        msg = messages[position]
-        content = msg.get("content", None)
-        has_tool_block = False
-        if isinstance(content, list):
-            for item in content:
-                if isinstance(item, dict) and item.get("type") in [
-                    "tool_call",
-                    "tool_result",
-                ]:
-                    has_tool_block = True
-                    break
-        elif isinstance(content, dict) and content.get("type") in [
-            "tool_call",
-            "tool_result",
-        ]:
-            has_tool_block = True
-        if has_tool_block:
+        if self._is_tool_only(messages[position]):
             new_position = position + 1
             while new_position < len(messages):
-                next_content = messages[new_position].get("content", None)
-                is_tool = False
-                if isinstance(next_content, list):
-                    is_tool = any(
-                        isinstance(item, dict) and item.get("type") in ["tool_call", "tool_result"]
-                        for item in next_content  # noqa: E501
-                    )
-                elif isinstance(next_content, dict):
-                    is_tool = next_content.get("type") in [
-                        "tool_call",
-                        "tool_result",
-                    ]
-                if not is_tool:
+                if not self._is_tool_only(messages[new_position]):
                     self.remove_cache_control_at_position(messages, position)
                     self.insert_cache_control(messages, new_position)
                     return new_position
                 new_position += 1
             new_position = position - 1
             while new_position >= 0:
-                prev_content = messages[new_position].get("content", None)
-                is_tool = False
-                if isinstance(prev_content, list):
-                    is_tool = any(
-                        isinstance(item, dict) and item.get("type") in ["tool_call", "tool_result"]
-                        for item in prev_content  # noqa: E501
-                    )
-                elif isinstance(prev_content, dict):
-                    is_tool = prev_content.get("type") in [
-                        "tool_call",
-                        "tool_result",
-                    ]
-                if not is_tool:
+                if not self._is_tool_only(messages[new_position]):
                     self.remove_cache_control_at_position(messages, position)
                     self.insert_cache_control(messages, new_position)
                     return new_position
                 new_position -= 1
         return position
+
+    @staticmethod
+    def _is_tool_only(message: Dict[str, Any]) -> bool:
+        """True when a message has tool blocks ("tool_use"/"tool_result") and no other block.
+
+        Such a message has no text block to carry the cache control directive,
+        so the directive is moved to the nearest message that has one.
+        """
+        content = message.get("content", None)
+        if isinstance(content, dict):
+            return content.get("type") in TOOL_BLOCK_TYPES
+        if isinstance(content, list):
+            blocks = [item for item in content if isinstance(item, dict)]
+            return bool(blocks) and all(item.get("type") in TOOL_BLOCK_TYPES for item in blocks)
+        return False
 
     def insert_cache_control(self, messages: List[Dict[str, Any]], position: int) -> None:
         """Insert a cache control directive at the specified position.
@@ -853,11 +869,17 @@ class CacheController:
             if not any(("cache_control" in item for item in content if isinstance(item, dict))):
                 for item in content:
                     if isinstance(item, dict) and "type" in item:
-                        if item["type"] not in ["tool_call", "tool_result"]:
+                        if item["type"] not in TOOL_BLOCK_TYPES:
                             item["cache_control"] = {"type": "ephemeral"}
                             break
+                else:
+                    # Only tool blocks: the API also accepts cache_control on them, so use the
+                    # last one rather than dropping the directive (shifting may move it later).
+                    blocks = [item for item in content if isinstance(item, dict)]
+                    if blocks:
+                        blocks[-1]["cache_control"] = {"type": "ephemeral"}
         elif isinstance(content, dict) and "cache_control" not in content:
-            if content.get("type") not in ["tool_call", "tool_result"]:
+            if content.get("type") not in TOOL_BLOCK_TYPES:
                 content["cache_control"] = {"type": "ephemeral"}
         tool_calls = msg.get("tool_calls", None)
         if tool_calls:

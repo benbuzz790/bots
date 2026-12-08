@@ -81,7 +81,9 @@ class ModelSpec:
         return info
 
 
-def _spec(model_id: str, provider: str, intelligence: int, max_tokens: int, cost_input: float, cost_output: float, **flags: Any) -> ModelSpec:
+def _spec(
+    model_id: str, provider: str, intelligence: int, max_tokens: int, cost_input: float, cost_output: float, **flags: Any
+) -> ModelSpec:
     return ModelSpec(model_id, provider, intelligence, max_tokens, cost_input, cost_output, **flags)
 
 
@@ -103,55 +105,137 @@ class Model(str, Enum):
     CLAUDE_SONNET_LATEST = _latest("claude-sonnet-latest", "sonnet", 2)
     CLAUDE_OPUS_LATEST = _latest("claude-opus-latest", "opus", 3)
 
-    GPT35TURBO = _spec('gpt-3.5-turbo', 'openai', 1, 4_096, 0.5, 1.5)
-    GPT35TURBO_16K = _spec('gpt-3.5-turbo-16k', 'openai', 1, 16_384, 3.00, 4.00)
-    GPT35TURBO_0125 = _spec('gpt-3.5-turbo-0125', 'openai', 1, 4_096, 0.5, 1.5)
-    GPT35TURBO_INSTRUCT = _spec('gpt-3.5-turbo-instruct', 'openai', 1, 4_096, 1.5, 2.00)
-    GPT4 = _spec('gpt-4', 'openai', 2, 8_192, 30.00, 60.00)
-    GPT41 = _spec('gpt-4.1', 'openai', 2, 8_192, 30.00, 60.00)
-    GPT4_0613 = _spec('gpt-4-0613', 'openai', 2, 8_192, 30.00, 60.00)
-    GPT4_32K = _spec('gpt-4-32k', 'openai', 3, 32_768, 60.00, 120.00)
-    GPT4_32K_0613 = _spec('gpt-4-32k-0613', 'openai', 3, 32_768, 60.00, 120.00)
-    GPT4O = _spec('gpt-4o', 'openai', 2, 16_384, 2.5, 10.00)
-    GPT4O_MINI = _spec('gpt-4o-mini', 'openai', 1, 16_384, 0.15, 0.6)
-    GPT52_INSTANT = _spec('gpt-5.2-instant', 'openai', 2, 128_000, 1.75, 14.00)
-    GPT52_THINKING = _spec('gpt-5.2-thinking', 'openai', 3, 128_000, 1.75, 14.00)
-    GPT52_PRO = _spec('gpt-5.2-pro', 'openai', 3, 128_000, 1.75, 14.00)
-    CLAUDE3_HAIKU = _spec('claude-3-haiku-20240307', 'anthropic', 1, 4_096, 0.25, 1.25, retired=True, retirement_date='2026-04-19')
-    CLAUDE3_SONNET = _spec('claude-3-sonnet-20240229', 'anthropic', 2, 4_096, 3.00, 15.00, deprecated=True, retired=True, retirement_date='2025-01-01')
-    CLAUDE3_OPUS = _spec('claude-3-opus-20240229', 'anthropic', 3, 4_096, 15.00, 75.00, deprecated=True, retired=True, retirement_date='2026-01-05')
-    CLAUDE35_SONNET_20241022 = _spec('claude-3-5-sonnet-20241022', 'anthropic', 2, 8_192, 3.00, 15.00, deprecated=True, retired=True, retirement_date='2025-01-01')
-    CLAUDE35_SONNET_20240620 = _spec('claude-3-5-sonnet-20240620', 'anthropic', 2, 8_192, 3.00, 15.00, deprecated=True, retired=True, retirement_date='2025-01-01')
-    CLAUDE4_SONNET = _spec('claude-sonnet-4-20250514', 'anthropic', 2, 64_000, 3.00, 15.00, deprecated=True, retired=True)
-    CLAUDE4_OPUS = _spec('claude-opus-4-20250514', 'anthropic', 3, 64_000, 15.00, 75.00, deprecated=True, retired=True)
-    CLAUDE41_OPUS = _spec('claude-opus-4-1-20250805', 'anthropic', 3, 64_000, 15.00, 75.00, retired=True)
-    CLAUDE45_HAIKU = _spec('claude-haiku-4-5-20251001', 'anthropic', 1, 64_000, 1.00, 5.00)
-    CLAUDE45_SONNET = _spec('claude-sonnet-4-5-20250929', 'anthropic', 2, 64_000, 3.00, 15.00)
-    CLAUDE45_OPUS = _spec('claude-opus-4-5-20251101', 'anthropic', 3, 64_000, 5.00, 25.00)
-    CLAUDE46_SONNET = _spec('claude-sonnet-4-6', 'anthropic', 2, 128_000, 3.00, 15.00)
-    CLAUDE46_OPUS = _spec('claude-opus-4-6', 'anthropic', 3, 128_000, 5.00, 25.00)
-    CLAUDE47_OPUS = _spec('claude-opus-4-7', 'anthropic', 3, 128_000, 5.00, 25.00, supports_temperature=False)
-    CLAUDE48_OPUS = _spec('claude-opus-4-8', 'anthropic', 3, 128_000, 5.00, 25.00, supports_temperature=False)
-    CLAUDE5_SONNET = _spec('claude-sonnet-5', 'anthropic', 2, 128_000, 2.00, 10.00, supports_temperature=False)
-    CLAUDE5_OPUS = _spec('claude-opus-5', 'anthropic', 3, 128_000, 5.00, 25.00, supports_temperature=False)
-    CLAUDE55_SONNET = _spec('claude-sonnet-5-5', 'anthropic', 2, 128_000, 2.00, 10.00, supports_temperature=False)
-    CLAUDE55_OPUS = _spec('claude-opus-5-5', 'anthropic', 3, 128_000, 4.00, 20.00, supports_temperature=False)
-    CLAUDE35_HAIKU_LATEST = _spec('claude-3-5-haiku-latest', 'anthropic', 1, 64_000, 1.00, 5.00, deprecated=True, retired=True, alias_for='claude-haiku-4-5-20251001')
-    CLAUDE35_SONNET_LATEST = _spec('claude-3-5-sonnet-latest', 'anthropic', 2, 8_192, 3.00, 15.00, deprecated=True, retired=True, alias_for='claude-3-5-sonnet-20241022')
-    CLAUDE_SONNET_4_LATEST = _spec('claude-sonnet-4-latest', 'anthropic', 2, 64_000, 3.00, 15.00, deprecated=True, retired=True, alias_for='claude-sonnet-4-20250514')
-    CLAUDE_OPUS_4_LATEST = _spec('claude-opus-4-latest', 'anthropic', 3, 64_000, 15.00, 75.00, deprecated=True, retired=True, alias_for='claude-opus-4-20250514')
-    GEMINI15_PRO = _spec('gemini-1.5-pro', 'google', 2, 8_192, 1.25, 10.00)
-    GEMINI15_FLASH = _spec('gemini-1.5-flash', 'google', 1, 8_192, 0.075, 0.3)
-    GEMINI20_FLASH = _spec('gemini-2.0-flash', 'google', 1, 8_192, 0.1, 0.4)
-    GEMINI25_FLASH = _spec('gemini-2.5-flash', 'google', 1, 8_192, 0.15, 0.6)
-    GEMINI25_FLASH_LITE = _spec('gemini-2.5-flash-lite', 'google', 1, 8_192, 0.1, 0.4)
-    GEMINI25_PRO = _spec('gemini-2.5-pro', 'google', 2, 65_536, 1.25, 10.00)
-    GEMINI3_FLASH = _spec('gemini-3-flash-preview', 'google', 1, 64_000, 0.5, 3.00)
-    GEMINI3_PRO = _spec('gemini-3-pro-preview', 'google', 3, 64_000, 2.00, 12.00)
-    CLAUDE45_HAIKU_ALIAS = _spec('claude-haiku-4-5', 'anthropic', 1, 64_000, 1.00, 5.00, alias_for='claude-haiku-4-5-20251001')
-    GPT4_TURBO = _spec('gpt-4-turbo', 'openai', 2, 128_000, 10.00, 30.00)
-    GEMINI20_PRO = _spec('gemini-2.0-pro', 'google', 2, 8_192, 1.25, 10.00)
-    GEMINI25_PRO_LONG = _spec('gemini-2.5-pro-long', 'google', 2, 65_536, 2.5, 15.00)
+    GPT35TURBO = _spec("gpt-3.5-turbo", "openai", 1, 4_096, 0.5, 1.5)
+    GPT35TURBO_16K = _spec("gpt-3.5-turbo-16k", "openai", 1, 16_384, 3.00, 4.00)
+    GPT35TURBO_0125 = _spec("gpt-3.5-turbo-0125", "openai", 1, 4_096, 0.5, 1.5)
+    GPT35TURBO_INSTRUCT = _spec("gpt-3.5-turbo-instruct", "openai", 1, 4_096, 1.5, 2.00)
+    GPT4 = _spec("gpt-4", "openai", 2, 8_192, 30.00, 60.00)
+    GPT41 = _spec("gpt-4.1", "openai", 2, 32_768, 2.00, 8.00)
+    GPT4_0613 = _spec("gpt-4-0613", "openai", 2, 8_192, 30.00, 60.00)
+    GPT4_32K = _spec("gpt-4-32k", "openai", 3, 32_768, 60.00, 120.00)
+    GPT4_32K_0613 = _spec("gpt-4-32k-0613", "openai", 3, 32_768, 60.00, 120.00)
+    GPT4O = _spec("gpt-4o", "openai", 2, 16_384, 2.5, 10.00)
+    GPT4O_MINI = _spec("gpt-4o-mini", "openai", 1, 16_384, 0.15, 0.6)
+    GPT52_INSTANT = _spec("gpt-5.2-instant", "openai", 2, 128_000, 1.75, 14.00)
+    GPT52_THINKING = _spec("gpt-5.2-thinking", "openai", 3, 128_000, 1.75, 14.00)
+    GPT52_PRO = _spec("gpt-5.2-pro", "openai", 3, 128_000, 1.75, 14.00)
+    CLAUDE3_HAIKU = _spec(
+        "claude-3-haiku-20240307", "anthropic", 1, 4_096, 0.25, 1.25, retired=True, retirement_date="2026-04-19"
+    )
+    CLAUDE3_SONNET = _spec(
+        "claude-3-sonnet-20240229",
+        "anthropic",
+        2,
+        4_096,
+        3.00,
+        15.00,
+        deprecated=True,
+        retired=True,
+        retirement_date="2025-01-01",
+    )
+    CLAUDE3_OPUS = _spec(
+        "claude-3-opus-20240229",
+        "anthropic",
+        3,
+        4_096,
+        15.00,
+        75.00,
+        deprecated=True,
+        retired=True,
+        retirement_date="2026-01-05",
+    )
+    CLAUDE35_SONNET_20241022 = _spec(
+        "claude-3-5-sonnet-20241022",
+        "anthropic",
+        2,
+        8_192,
+        3.00,
+        15.00,
+        deprecated=True,
+        retired=True,
+        retirement_date="2025-01-01",
+    )
+    CLAUDE35_SONNET_20240620 = _spec(
+        "claude-3-5-sonnet-20240620",
+        "anthropic",
+        2,
+        8_192,
+        3.00,
+        15.00,
+        deprecated=True,
+        retired=True,
+        retirement_date="2025-01-01",
+    )
+    CLAUDE4_SONNET = _spec("claude-sonnet-4-20250514", "anthropic", 2, 64_000, 3.00, 15.00, deprecated=True, retired=True)
+    CLAUDE4_OPUS = _spec("claude-opus-4-20250514", "anthropic", 3, 64_000, 15.00, 75.00, deprecated=True, retired=True)
+    CLAUDE41_OPUS = _spec("claude-opus-4-1-20250805", "anthropic", 3, 64_000, 15.00, 75.00, retired=True)
+    CLAUDE45_HAIKU = _spec("claude-haiku-4-5-20251001", "anthropic", 1, 64_000, 1.00, 5.00)
+    CLAUDE45_SONNET = _spec("claude-sonnet-4-5-20250929", "anthropic", 2, 64_000, 3.00, 15.00)
+    CLAUDE45_OPUS = _spec("claude-opus-4-5-20251101", "anthropic", 3, 64_000, 5.00, 25.00)
+    CLAUDE46_SONNET = _spec("claude-sonnet-4-6", "anthropic", 2, 128_000, 3.00, 15.00)
+    CLAUDE46_OPUS = _spec("claude-opus-4-6", "anthropic", 3, 128_000, 5.00, 25.00)
+    CLAUDE47_OPUS = _spec("claude-opus-4-7", "anthropic", 3, 128_000, 5.00, 25.00, supports_temperature=False)
+    CLAUDE48_OPUS = _spec("claude-opus-4-8", "anthropic", 3, 128_000, 5.00, 25.00, supports_temperature=False)
+    CLAUDE5_SONNET = _spec("claude-sonnet-5", "anthropic", 2, 128_000, 2.00, 10.00, supports_temperature=False)
+    CLAUDE5_OPUS = _spec("claude-opus-5", "anthropic", 3, 128_000, 5.00, 25.00, supports_temperature=False)
+    CLAUDE55_SONNET = _spec("claude-sonnet-5-5", "anthropic", 2, 128_000, 2.00, 10.00, supports_temperature=False)
+    CLAUDE55_OPUS = _spec("claude-opus-5-5", "anthropic", 3, 128_000, 4.00, 20.00, supports_temperature=False)
+    CLAUDE35_HAIKU_LATEST = _spec(
+        "claude-3-5-haiku-latest",
+        "anthropic",
+        1,
+        64_000,
+        1.00,
+        5.00,
+        deprecated=True,
+        retired=True,
+        alias_for="claude-haiku-4-5-20251001",
+    )
+    CLAUDE35_SONNET_LATEST = _spec(
+        "claude-3-5-sonnet-latest",
+        "anthropic",
+        2,
+        8_192,
+        3.00,
+        15.00,
+        deprecated=True,
+        retired=True,
+        alias_for="claude-3-5-sonnet-20241022",
+    )
+    CLAUDE_SONNET_4_LATEST = _spec(
+        "claude-sonnet-4-latest",
+        "anthropic",
+        2,
+        64_000,
+        3.00,
+        15.00,
+        deprecated=True,
+        retired=True,
+        alias_for="claude-sonnet-4-20250514",
+    )
+    CLAUDE_OPUS_4_LATEST = _spec(
+        "claude-opus-4-latest",
+        "anthropic",
+        3,
+        64_000,
+        15.00,
+        75.00,
+        deprecated=True,
+        retired=True,
+        alias_for="claude-opus-4-20250514",
+    )
+    GEMINI15_PRO = _spec("gemini-1.5-pro", "google", 2, 8_192, 1.25, 10.00)
+    GEMINI15_FLASH = _spec("gemini-1.5-flash", "google", 1, 8_192, 0.075, 0.3)
+    GEMINI20_FLASH = _spec("gemini-2.0-flash", "google", 1, 8_192, 0.1, 0.4)
+    GEMINI25_FLASH = _spec("gemini-2.5-flash", "google", 1, 8_192, 0.15, 0.6)
+    GEMINI25_FLASH_LITE = _spec("gemini-2.5-flash-lite", "google", 1, 8_192, 0.1, 0.4)
+    GEMINI25_PRO = _spec("gemini-2.5-pro", "google", 2, 65_536, 1.25, 10.00)
+    GEMINI3_FLASH = _spec("gemini-3-flash-preview", "google", 1, 64_000, 0.5, 3.00)
+    GEMINI3_PRO = _spec("gemini-3-pro-preview", "google", 3, 64_000, 2.00, 12.00)
+    CLAUDE45_HAIKU_ALIAS = _spec("claude-haiku-4-5", "anthropic", 1, 64_000, 1.00, 5.00, alias_for="claude-haiku-4-5-20251001")
+    GPT4_TURBO = _spec("gpt-4-turbo", "openai", 2, 128_000, 10.00, 30.00)
+    GEMINI20_PRO = _spec("gemini-2.0-pro", "google", 2, 8_192, 1.25, 10.00)
+    GEMINI25_PRO_LONG = _spec("gemini-2.5-pro-long", "google", 2, 65_536, 2.5, 15.00)
 
     # ------------------------------------------------------------------ metadata
 
