@@ -86,6 +86,7 @@ class BotSession:
         self.function_filter = function_filter
         self.last_user_message = None
         self.pending_prefill = None
+        self.last_command_response = ""
 
         # Initialize handlers
         self.system = SystemHandler()
@@ -169,6 +170,7 @@ class BotSession:
         Returns:
             String response from the bot or command execution
         """
+        self.last_command_response = ""
         if not user_input or not user_input.strip():
             return ""
 
@@ -180,13 +182,18 @@ class BotSession:
 
         # Special case: bare "clear" command (no slash) - delegate to SystemHandler
         if user_input.lower() == "clear":
-            return self._handle_command(self.context.bot_instance, "/clear")
+            self.last_command_response = self._handle_command(self.context.bot_instance, "/clear")
+            return self.last_command_response
 
-        # Check if input contains a command at the end
+        # Check if input contains a command at the end. Only a registered
+        # command counts, so text like "see /usr/bin" is sent as plain chat.
         parts = user_input.split()
-        has_command_at_end = len(parts) > 1 and parts[-1].startswith("/")
+        has_command_at_end = len(parts) > 1 and parts[-1] in self.commands
 
         responses = []
+        # Output the frontend must display itself (chat replies are shown by
+        # the real-time callbacks, so they are not included here).
+        command_responses = []
 
         if has_command_at_end:
             # Extract message and command
@@ -203,12 +210,14 @@ class BotSession:
             cmd_response = self._handle_command(self.context.bot_instance, command)
             if cmd_response:
                 responses.append(cmd_response)
+                command_responses.append(cmd_response)
 
         elif user_input.startswith("/"):
             # Command at start - handle normally
             cmd_response = self._handle_command(self.context.bot_instance, user_input)
             if cmd_response:
                 responses.append(cmd_response)
+                command_responses.append(cmd_response)
 
         else:
             # Regular chat
@@ -217,8 +226,11 @@ class BotSession:
                 if chat_response:
                     responses.append(chat_response)
             else:
-                responses.append("No bot instance. Use /load to load a bot or create one manually.")
+                no_bot_msg = "No bot instance. Use /load to load a bot or create one manually."
+                responses.append(no_bot_msg)
+                command_responses.append(no_bot_msg)
 
+        self.last_command_response = "\n\n".join(command_responses)
         return "\n\n".join(responses) if responses else ""
 
     def _handle_command(self, bot: Optional[Bot], user_input: str) -> str:

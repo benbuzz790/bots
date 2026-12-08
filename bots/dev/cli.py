@@ -1786,12 +1786,15 @@ class SystemHandler:
 
     def auto(self, bot: Bot, context: CLIContext, args: List[str]) -> str:
         """Run bot autonomously until it stops using tools."""
+        # Keep the raw-mode state local: context.old_terminal_settings holds the
+        # original (cooked) settings saved by CLI.run and restored on /exit, so it
+        # must not be overwritten with settings captured while already in raw mode.
+        old_settings = None
         try:
             import bots.flows.functional_prompts as fp
 
             context.conversation_backup = bot.conversation
             old_settings = setup_raw_mode()
-            context.old_terminal_settings = old_settings
 
             # Check for interrupt before starting
             if check_for_interrupt():
@@ -1933,12 +1936,12 @@ class SystemHandler:
             return ""
 
         except KeyboardInterrupt:
-            if context.old_terminal_settings:
-                restore_terminal(context.old_terminal_settings)
+            if old_settings:
+                restore_terminal(old_settings)
             return "\nAutonomous execution interrupted by user"
         except Exception as e:
-            if context.old_terminal_settings:
-                restore_terminal(context.old_terminal_settings)
+            if old_settings:
+                restore_terminal(old_settings)
             return f"Error in autonomous mode: {str(e)}"
 
     def auto_stash(self, bot: Bot, context: CLIContext, args: List[str]) -> str:
@@ -2156,7 +2159,11 @@ class SystemHandler:
             current_provider = current_engine.get_info()["provider"]
 
             # Filter engines by current provider
-            provider_models = [e for e in Engines if e.provider == current_provider and not e.retired and not e.is_latest_shortcut and not e.spec.alias_for]
+            provider_models = [
+                e
+                for e in Engines
+                if e.provider == current_provider and not e.retired and not e.is_latest_shortcut and not e.spec.alias_for
+            ]
 
             output = []
             output.append(f"\nCurrent model: {current_engine.value}\n")
@@ -2200,7 +2207,11 @@ class SystemHandler:
         current_engine = bot.model_engine
         target = args[0]
         current_provider = current_engine.get_info()["provider"]
-        provider_models = [e for e in Engines if e.provider == current_provider and not e.retired and not e.is_latest_shortcut and not e.spec.alias_for]
+        provider_models = [
+            e
+            for e in Engines
+            if e.provider == current_provider and not e.retired and not e.is_latest_shortcut and not e.spec.alias_for
+        ]
 
         # Try to parse as number (1-based index within current provider)
         try:
@@ -2805,6 +2816,46 @@ class CLI:
         """Set pending prefill in session."""
         self.session.pending_prefill = value
 
+    def _get_user_input(self, prompt_text: str) -> str:
+        """Read the next input line, pre-filling any prompt loaded by /p or /r.
+
+        With readline the loaded prompt is inserted into the line for editing.
+        Without readline (e.g. Windows) it is printed, and pressing Enter on an
+        empty line sends it unchanged.
+        """
+        prefill = self.session.pending_prefill
+        self.session.pending_prefill = None
+        if not prefill:
+            return input(prompt_text)
+
+        if HAS_READLINE:
+
+            def startup_hook():
+                readline.insert_text(prefill)
+                readline.redisplay()
+
+            readline.set_startup_hook(startup_hook)
+            try:
+                return input(prompt_text)
+            finally:
+                readline.set_startup_hook(None)
+
+        print(f"Loaded prompt (press Enter to send it, or type a replacement):\n{prefill}")
+        typed = input(prompt_text)
+        return typed if typed.strip() else prefill
+
+    def _display_command_output(self):
+        """Display the output of commands from the last session input, once."""
+        output = self.session.last_command_response
+        if output:
+            pretty(
+                output,
+                "system",
+                self.context.config.width,
+                self.context.config.indent,
+                COLOR_SYSTEM,
+            )
+
     def run(self):
         """Main CLI loop with terminal I/O."""
         try:
@@ -2845,7 +2896,7 @@ class CLI:
                             COLOR_SYSTEM,
                         )
 
-                    user_input = input(f"{COLOR_USER}You: {COLOR_RESET}").strip()
+                    user_input = self._get_user_input(f"{COLOR_USER}You: {COLOR_RESET}").strip()
 
                     # Handle /exit command early
                     if user_input == "/exit":
@@ -2861,21 +2912,9 @@ class CLI:
                     if response == "__EXIT__":
                         raise SystemExit(0)
 
-                    # Display response if not already displayed by callbacks
-                    # The session returns responses for commands, but chat responses
-                    # are displayed by the RealTimeDisplayCallbacks
-                    if response and not user_input.startswith("/") and " /" not in user_input:
-                        # This is a chat response - already displayed by callback
-                        pass
-                    elif response:
-                        # This is a command response - display it
-                        pretty(
-                            response,
-                            "system",
-                            self.context.config.width,
-                            self.context.config.indent,
-                            COLOR_SYSTEM,
-                        )
+                    # Chat replies are displayed by the RealTimeDisplayCallbacks;
+                    # only command output still needs displaying here.
+                    self._display_command_output()
 
                 except KeyboardInterrupt:
                     print("\nUse /exit to quit.")
@@ -3183,12 +3222,14 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description="Interactive CLI for AI bots with conversation management and dynamic parameter collection.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=textwrap.dedent("""
+        epilog=textwrap.dedent(
+            """
              Examples:
              python -m bots.dev.cli_combined                    # Start with new bot
              python -m bots.dev.cli_combined mybot.bot          # Load bot from file
              python -m bots.dev.cli_combined saved_conversation # Load bot (auto-adds .bot extension)
-             """.strip()),
+             """.strip()
+        ),
     )
     parser.add_argument("filename", nargs="?", help="Bot file to load (.bot extension will be added if not present)")
     parser.add_argument(

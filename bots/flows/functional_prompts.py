@@ -41,12 +41,17 @@ Example:
 
 import logging
 import os
+import tempfile
+import weakref
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, List, Optional, Tuple, Union
 
 from bots.foundation.base import Bot, ConversationNode
 
 logger = logging.getLogger(__name__)
+
+# Per-bot call counts for conditions.five_iterations (weak keys: no leak, no state on the bot)
+_five_iteration_counts: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
 # Type Aliases
 Prompt = str  # A string containing a prompt to be sent to the bot
@@ -104,25 +109,25 @@ class conditions:
         return "READY" in bot.conversation.content
 
     @staticmethod
-    def five_iterations(bot: Bot):
-        """Create a condition that stops after five iterations.
+    def five_iterations(bot: Bot) -> bool:
+        """Stop condition that becomes True on every fifth check for a given bot.
 
         Use when you want to prevent infinite loops by setting an iteration limit.
-        Note: This requires external counter management.
+        The count is kept per bot and resets after reaching five, so the
+        condition can be reused for later loops.
 
         Args:
-            max_count (int): Maximum number of iterations allowed
+            bot (Bot): The bot being checked
 
         Returns:
-            Callable[[Bot], bool]: A condition function with iteration counting
+            bool: True on the fifth call for this bot, False otherwise
         """
-        iteration_count = {"count": 0}
-
-        def condition(bot: Bot) -> bool:
-            iteration_count["count"] += 1
-            return iteration_count["count"] >= 5
-
-        return condition
+        count = _five_iteration_counts.get(bot, 0) + 1
+        if count >= 5:
+            _five_iteration_counts.pop(bot, None)
+            return True
+        _five_iteration_counts[bot] = count
+        return False
 
     @staticmethod
     def no_new_tools_used(bot: Bot) -> bool:
@@ -357,7 +362,7 @@ def single_prompt(
         try:
             callback([response], [node])
         except Exception:
-            pass  # Don't let callback errors break the main function
+            logger.warning("functional prompt callback failed", exc_info=True)
     return (response, node)
 
 
@@ -404,7 +409,7 @@ def chain(
             try:
                 callback(responses, nodes)
             except Exception:
-                pass  # Don't let callback errors break the main function
+                logger.warning("functional prompt callback failed", exc_info=True)
     return responses, nodes
 
 
@@ -488,8 +493,9 @@ def branch(
                 try:
                     callback([response], [node])
                 except Exception:
-                    pass  # Don't let callback errors break the main function
+                    logger.warning("functional prompt callback failed", exc_info=True)
         except Exception:
+            logger.exception("functional prompt branch failed")
             response = None
             node = None
         finally:
@@ -579,8 +585,14 @@ def recombine(
     """
     start_point = bot.conversation
     response, node = recombinator_function(responses, nodes, **kwargs)
-    node.parent = start_point
-    start_point.replies[-1] = node
+    if node is None:
+        return response, node
+    if node.parent is None:
+        # A fresh node from the recombinator: attach it at the current position.
+        # Never replace an existing reply.
+        node.parent = start_point
+        start_point.replies.append(node)
+    # A node already in the tree (e.g. one of the branch nodes) stays where it is.
     bot.conversation = node
     return response, node
 
@@ -676,7 +688,10 @@ def tree_of_thought(
         - Final node links to all exploration branches
         - All branch contexts are preserved for reference
     """
+    start_point = bot.conversation
     responses, nodes = branch(bot, prompts, callback=callback)
+    # branch() leaves the cursor on the last branch; combine at the branching point
+    bot.conversation = start_point
     final_response = recombine(bot, responses, nodes, recombinator_function)
     return final_response
 
@@ -792,7 +807,7 @@ def prompt_while(
             try:
                 callback(responses, nodes)
             except Exception:
-                pass  # Don't let callback errors break the main function
+                logger.warning("functional prompt callback failed", exc_info=True)
     return responses, nodes
 
 
@@ -971,7 +986,7 @@ def chain_while(
             try:
                 callback(responses, nodes)
             except Exception:
-                pass  # Don't let callback errors break the main function
+                logger.warning("functional prompt callback failed", exc_info=True)
     return responses, nodes
 
 
@@ -1057,15 +1072,39 @@ def branch_while(
                     try:
                         callback([response], [bot.conversation])
                     except Exception:
-                        pass  # Don't let callback errors break the main function
+                        logger.warning("functional prompt callback failed", exc_info=True)
             node = bot.conversation
         except Exception:
+            logger.exception("functional prompt branch failed")
             response = None
             node = None
         finally:
             responses.append(response)
             nodes.append(node)
     return responses, nodes
+
+
+def _save_temp_copy(bot: Bot) -> str:
+    """Save bot to a unique temporary .bot file and return the path actually written.
+
+    Each call gets its own file, so concurrent par_*/broadcast_* runs cannot
+    overwrite each other. The caller must restore bot.filename/bot.autosave and
+    delete the file (see _cleanup_temp_copy).
+    """
+    fd, path = tempfile.mkstemp(suffix=".bot", prefix="bots_par_")
+    os.close(fd)
+    return bot.save(path)
+
+
+def _cleanup_temp_copy(bot: Bot, temp_file: Optional[str], original_filename: Any, original_autosave: bool) -> None:
+    """Restore the bot's tracked filename and autosave flag, and delete the temp file."""
+    bot.filename = original_filename
+    bot.autosave = original_autosave
+    if temp_file:
+        try:
+            os.remove(temp_file)
+        except OSError:
+            pass
 
 
 def par_branch(
@@ -1109,53 +1148,52 @@ def par_branch(
     """
 
     original_autosave = bot.autosave
+    original_filename = getattr(bot, "filename", None)
     original_conversation = bot.conversation
     bot.autosave = False
-    temp_file = "temp_bot.bot"
-    bot.save(temp_file)
+    temp_file = None
     responses = [None] * len(prompts)
     nodes = [None] * len(prompts)
-
-    def process_prompt(index: int, prompt: str) -> Tuple[int, Response, ResponseNode]:
-        try:
-            branch_bot = Bot.load(temp_file)
-            branch_bot.autosave = False
-            response = branch_bot.respond(prompt)
-            new_node = branch_bot.conversation
-            # Don't modify original_conversation here - do it after threads complete
-            # Just return the node so we can link it properly later
-            return index, response, new_node
-        except Exception:
-            return index, None, None
-
-    with ThreadPoolExecutor() as executor:
-        futures = [executor.submit(process_prompt, i, prompt) for i, prompt in enumerate(prompts)]
-        for future in as_completed(futures):
-            idx, response, new_node = future.result()
-
-            if new_node is not None:
-                # Link the node to the original conversation after thread completes
-                new_node.parent.parent = original_conversation
-                original_conversation.replies.append(new_node.parent)
-
-                responses[idx] = response
-                nodes[idx] = new_node.parent
-
-                # Call callback after thread completes if provided
-                if callback:
-                    try:
-                        callback([response], [new_node])
-                    except Exception:
-                        pass  # Don't let callback errors break the main function
-            else:
-                responses[idx] = None
-                nodes[idx] = None
-
-    bot.autosave = original_autosave
     try:
-        os.remove(temp_file)
-    except OSError:
-        pass
+        temp_file = _save_temp_copy(bot)
+
+        def process_prompt(index: int, prompt: str) -> Tuple[int, Response, ResponseNode]:
+            try:
+                branch_bot = Bot.load(temp_file)
+                branch_bot.autosave = False
+                response = branch_bot.respond(prompt)
+                new_node = branch_bot.conversation
+                # Don't modify original_conversation here - do it after threads complete
+                # Just return the node so we can link it properly later
+                return index, response, new_node
+            except Exception:
+                logger.exception("par_branch: branch %d failed", index)
+                return index, None, None
+
+        with ThreadPoolExecutor() as executor:
+            futures = [executor.submit(process_prompt, i, prompt) for i, prompt in enumerate(prompts)]
+            for future in as_completed(futures):
+                idx, response, new_node = future.result()
+
+                if new_node is not None:
+                    # Link the node to the original conversation after thread completes
+                    new_node.parent.parent = original_conversation
+                    original_conversation.replies.append(new_node.parent)
+
+                    responses[idx] = response
+                    nodes[idx] = new_node.parent
+
+                    # Call callback after thread completes if provided
+                    if callback:
+                        try:
+                            callback([response], [new_node])
+                        except Exception:
+                            logger.warning("par_branch: callback failed", exc_info=True)
+                else:
+                    responses[idx] = None
+                    nodes[idx] = None
+    finally:
+        _cleanup_temp_copy(bot, temp_file, original_filename, original_autosave)
     return responses, nodes
 
 
@@ -1236,10 +1274,14 @@ def par_branch_while(
     """
 
     original_autosave = bot.autosave
+    original_filename = getattr(bot, "filename", None)
     original_conversation = bot.conversation
     bot.autosave = False
-    temp_file = "temp_bot.bot"
-    bot.save(temp_file)
+    try:
+        temp_file = _save_temp_copy(bot)
+    except Exception:
+        _cleanup_temp_copy(bot, None, original_filename, original_autosave)
+        raise
     responses = [None] * len(prompt_list)
     nodes = [None] * len(prompt_list)
 
@@ -1265,45 +1307,43 @@ def par_branch_while(
             # Return the first response node so we can link it properly later
             return index, response, first_response_node, final_node
         except Exception:
+            logger.exception("par_branch_while: branch %d failed", index)
             return index, None, None, None
 
-    with ThreadPoolExecutor() as executor:
-        # Submit all tasks with explicit parameters instead of closure
-        futures = [
-            executor.submit(process_branch, i, prompt, temp_file, stop_condition, continue_prompt, callback is not None)
-            for i, prompt in enumerate(prompt_list)
-        ]
-
-        for future in as_completed(futures):
-            result = future.result()
-            if len(result) == 4:
-                idx, response, first_response_node, final_node = result
-
-                if first_response_node is not None and final_node is not None:
-                    # Link the first node back to the original conversation
-                    first_response_node.parent.parent = original_conversation
-                    # And link the original conversation to the initial prompt node
-                    original_conversation.replies.append(first_response_node.parent)
-
-                    # Store the final response and the parent of the final node
-                    responses[idx] = response
-                    nodes[idx] = final_node.parent
-
-                    # Call callback after thread completes if provided
-                    if callback:
-                        try:
-                            callback([response], [final_node.parent])
-                        except Exception:
-                            pass  # Don't let callback errors break the main function
-                else:
-                    responses[idx] = None
-                    nodes[idx] = None
-
-    bot.autosave = original_autosave
     try:
-        os.remove(temp_file)
-    except OSError:
-        pass
+        with ThreadPoolExecutor() as executor:
+            # Submit all tasks with explicit parameters instead of closure
+            futures = [
+                executor.submit(process_branch, i, prompt, temp_file, stop_condition, continue_prompt, callback is not None)
+                for i, prompt in enumerate(prompt_list)
+            ]
+
+            for future in as_completed(futures):
+                result = future.result()
+                if len(result) == 4:
+                    idx, response, first_response_node, final_node = result
+
+                    if first_response_node is not None and final_node is not None:
+                        # Link the first node back to the original conversation
+                        first_response_node.parent.parent = original_conversation
+                        # And link the original conversation to the initial prompt node
+                        original_conversation.replies.append(first_response_node.parent)
+
+                        # Store the final response and the parent of the final node
+                        responses[idx] = response
+                        nodes[idx] = final_node.parent
+
+                        # Call callback after thread completes if provided
+                        if callback:
+                            try:
+                                callback([response], [final_node.parent])
+                            except Exception:
+                                logger.warning("par_branch_while: callback failed", exc_info=True)
+                    else:
+                        responses[idx] = None
+                        nodes[idx] = None
+    finally:
+        _cleanup_temp_copy(bot, temp_file, original_filename, original_autosave)
     return responses, nodes
 
 
@@ -1384,6 +1424,7 @@ def par_dispatch(
             result = functional_prompt(bot, **kwargs)
             return index, result
         except Exception:
+            logger.exception("par_dispatch: bot %d failed", index)
             return index, (None, None)
 
     with ThreadPoolExecutor() as executor:
@@ -1407,10 +1448,14 @@ def broadcast_to_leaves(
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     original_autosave = bot.autosave
+    original_filename = getattr(bot, "filename", None)
     original_conversation = bot.conversation
     bot.autosave = False
-    temp_file = "temp_broadcast_bot.bot"
-    bot.save(temp_file)
+    try:
+        temp_file = _save_temp_copy(bot)
+    except Exception:
+        _cleanup_temp_copy(bot, None, original_filename, original_autosave)
+        raise
 
     # Find all leaf nodes starting from current position
     def find_leaves(node: ConversationNode) -> List[ConversationNode]:
@@ -1453,34 +1498,33 @@ def broadcast_to_leaves(
                         try:
                             callback([response], [leaf_bot.conversation])
                         except Exception:
-                            pass
+                            logger.warning("broadcast_to_leaves: callback failed", exc_info=True)
             elif callback:
                 try:
                     callback([response], [leaf_bot.conversation])
                 except Exception:
-                    pass
+                    logger.warning("broadcast_to_leaves: callback failed", exc_info=True)
+            # leaf_bot answered on the original leaf node, so the new nodes are
+            # already children of that leaf. Do not re-link them elsewhere: that
+            # put one node under two parents (and twice under a leaf start node).
             final_node = leaf_bot.conversation
-            final_node.parent.parent = original_conversation
-            original_conversation.replies.append(final_node.parent)
             return index, response, final_node.parent
         except Exception:
+            logger.exception("broadcast_to_leaves: leaf %d failed", index)
             return index, None, None
 
     # Process all leaves in parallel
-    with ThreadPoolExecutor() as executor:
-        futures = [executor.submit(process_leaf, i, leaf) for i, leaf in enumerate(target_leaves)]
-        for future in as_completed(futures):
-            idx, response, node = future.result()
-            responses[idx] = response
-            nodes[idx] = node
-
-    # Restore bot state
-    bot.autosave = original_autosave
-    bot.conversation = original_conversation
     try:
-        os.remove(temp_file)
-    except OSError:
-        pass
+        with ThreadPoolExecutor() as executor:
+            futures = [executor.submit(process_leaf, i, leaf) for i, leaf in enumerate(target_leaves)]
+            for future in as_completed(futures):
+                idx, response, node = future.result()
+                responses[idx] = response
+                nodes[idx] = node
+    finally:
+        # Restore bot state
+        bot.conversation = original_conversation
+        _cleanup_temp_copy(bot, temp_file, original_filename, original_autosave)
     return responses, nodes
 
 
@@ -1543,10 +1587,14 @@ def broadcast_fp(
         skip = []
 
     original_autosave = bot.autosave
+    original_filename = getattr(bot, "filename", None)
     original_conversation = bot.conversation
     bot.autosave = False
-    temp_file = "temp_broadcast_fp_bot.bot"
-    bot.save(temp_file)
+    try:
+        temp_file = _save_temp_copy(bot)
+    except Exception:
+        _cleanup_temp_copy(bot, None, original_filename, original_autosave)
+        raise
 
     # Find all leaf nodes starting from current position
     def find_leaves(node: ConversationNode) -> List[ConversationNode]:
@@ -1599,28 +1647,25 @@ def broadcast_fp(
                 final_response = None
                 final_node = None
 
-            if final_node:
-                final_node.parent.parent = original_conversation
-                original_conversation.replies.append(final_node.parent)
-
+            # The functional prompt ran on the original leaf node, so its new nodes
+            # are already children of that leaf; re-linking them put one node
+            # under two parents (and twice under a leaf start node).
             return index, final_response, final_node.parent if final_node else None
         except Exception:
+            logger.exception("broadcast_fp: leaf %d failed", index)
             return index, None, None
 
     # Process all leaves in parallel
-    with ThreadPoolExecutor() as executor:
-        futures = [executor.submit(process_leaf, i, leaf) for i, leaf in enumerate(target_leaves)]
-        for future in as_completed(futures):
-            idx, response, node = future.result()
-            responses[idx] = response
-            nodes[idx] = node
-
-    # Restore bot state
-    bot.autosave = original_autosave
-    bot.conversation = original_conversation
     try:
-        os.remove(temp_file)
-    except OSError:
-        pass
+        with ThreadPoolExecutor() as executor:
+            futures = [executor.submit(process_leaf, i, leaf) for i, leaf in enumerate(target_leaves)]
+            for future in as_completed(futures):
+                idx, response, node = future.result()
+                responses[idx] = response
+                nodes[idx] = node
+    finally:
+        # Restore bot state
+        bot.conversation = original_conversation
+        _cleanup_temp_copy(bot, temp_file, original_filename, original_autosave)
 
     return responses, nodes

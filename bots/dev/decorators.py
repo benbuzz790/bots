@@ -43,6 +43,8 @@ import logging
 import os
 import sys
 import traceback
+import types
+import typing
 from functools import wraps
 from typing import Any, Callable
 
@@ -354,10 +356,13 @@ def debug_on_error(func: Callable) -> Callable:
         except Exception:
             type, value, tb = sys.exc_info()
             traceback.print_exception(type, value, tb)
-            print("\n--- Entering post-mortem debugging ---")
-            import pdb
+            # Without an interactive stdin pdb just hits EOF; skip it and re-raise.
+            if sys.stdin is not None and hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
+                print("\n--- Entering post-mortem debugging ---")
+                import pdb
 
-            pdb.post_mortem(tb)
+                pdb.post_mortem(tb)
+            raise
 
     return wrapper
 
@@ -388,7 +393,8 @@ def log_errors(func: Callable) -> Callable:
             result = func(*args, **kwargs)
 
             # Check if result is a string that starts with "Tool Failed:" (the specific format from handle_errors)
-            if isinstance(result, str) and result.startswith("Tool Failed:"):
+            # or "Error:" (the format many tools return on their own)
+            if isinstance(result, str) and result.startswith(("Tool Failed:", "Error:")):
                 _log_error_to_file(func.__name__, f"Function returned error message: {result}", args, kwargs)
 
             return result
@@ -495,8 +501,12 @@ def toolify(description: str = None, preconditions: list = None, postconditions:
                 return _convert_tool_output(result)
 
             except KeyboardInterrupt as e:
-                # Convert KeyboardInterrupt to ToolExecutionError to prevent it from
-                # bubbling up to CLI and being treated as user Ctrl+C
+                # A bare KeyboardInterrupt is a real user Ctrl+C: let it propagate.
+                if not e.args:
+                    raise
+                # A KeyboardInterrupt with a message comes from the tool itself (e.g. a
+                # server hitting a port conflict). Convert it to ToolExecutionError so it
+                # is not treated as user Ctrl+C by the CLI.
                 from bots.utils.helpers import _process_error
 
                 tool_error = ToolExecutionError(f"Tool execution interrupted: {str(e)}")
@@ -585,8 +595,27 @@ def _convert_string_to_type(value, type_hint):
     if type_hint == inspect.Parameter.empty:
         return value
 
+    # Optional[X] / Union[X, None] / X | None: convert to X, and map "None"/"null" to None
+    origin = typing.get_origin(type_hint)
+    if origin is typing.Union or (getattr(types, "UnionType", None) is not None and origin is types.UnionType):
+        all_args = typing.get_args(type_hint)
+        non_none = [a for a in all_args if a is not type(None)]
+        if len(non_none) < len(all_args) and isinstance(value, str) and value.strip().lower() in ("none", "null"):
+            return None
+        if len(non_none) == 1:
+            return _convert_string_to_type(value, non_none[0])
+        return value
+
+    # Parameterised generics (List[str], dict[str, int], ...): check against the origin type
+    if origin is not None:
+        type_hint = origin
+
     # If already the right type, return as-is
-    if isinstance(value, type_hint):
+    try:
+        if isinstance(value, type_hint):
+            return value
+    except TypeError:
+        # Hint cannot be used with isinstance (e.g. Any, TypeVar): leave the value alone
         return value
 
     # Convert string to target type
@@ -602,18 +631,18 @@ def _convert_string_to_type(value, type_hint):
             lower_val = value.lower()
             if lower_val in ("true", "1", "yes", "on"):
                 return True
-            elif lower_val in ("false", "0", "no", "off"):
+            elif lower_val in ("false", "0", "no", "off", "none", "null", ""):
                 return False
         return bool(value)
     elif type_hint == list:
-        # Parse string as Python list literal
+        # Parse string as Python list literal (or JSON)
         if isinstance(value, str):
-            return ast.literal_eval(value)
+            return _parse_literal(value)
         return list(value)
     elif type_hint == dict:
-        # Parse string as Python dict literal
+        # Parse string as Python dict literal (or JSON)
         if isinstance(value, str):
-            return ast.literal_eval(value)
+            return _parse_literal(value)
         return dict(value)
     else:
         # For other types, try direct conversion or return as string
@@ -621,6 +650,19 @@ def _convert_string_to_type(value, type_hint):
             return type_hint(value)
         except (ValueError, TypeError):
             return value
+
+
+def _parse_literal(value: str):
+    """Parse a Python literal, falling back to JSON (true/false/null) if that fails."""
+    try:
+        return ast.literal_eval(value)
+    except (ValueError, SyntaxError) as literal_error:
+        import json
+
+        try:
+            return json.loads(value)
+        except ValueError:
+            raise literal_error
 
 
 def _convert_tool_output(result):
@@ -677,6 +719,7 @@ def _log_error_to_file(function_name: str, error_message: str, args: tuple = Non
     # Create timestamp
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+    args_str = ""
     args_parts = []
     if args:
         args_parts.append(f"args={args}")
