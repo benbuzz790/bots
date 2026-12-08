@@ -220,30 +220,8 @@ Inside, you chat normally and use slash commands to drive the session. `/up`, `/
 
 ## Level 6: runtime code generation with @lazy
 
-The `@lazy` decorator defers a function's or class's implementation until the first time it runs, then has a bot write it from the description in the decorator. The body you write is just a placeholder.
-
-```python
-from bots import lazy
-
-@lazy("Implement quicksort with clear comments.")
-def quicksort(arr: list[int]) -> list[int]:
-    pass   # generated on first call
-
-print(quicksort([3, 1, 4, 1, 5, 9, 2, 6]))   # [1, 1, 2, 3, 4, 5, 6, 9]
-```
-
-You can give it more context and a specialized bot for harder jobs:
-
-```python
-@lazy(
-    "Implement a thread-safe LRU cache with TTL support.",
-    context="high",                          # include surrounding source as context
-    bot=bots.load("architecture_expert.bot"),
-)
-class TTLCache:
-    pass
-```
+The `@lazy` decorators (`@lazy`, `@lazy_fn`, `@lazy_class`) were moved out of `bots` into a separate package, [lazy-impl](https://github.com/benbuzz790/lazy-impl). They defer a function's or class's implementation until it is first called, then have a bot write it. Install the package with `pip install lazy-impl` and follow its README for usage. `from bots import lazy` no longer works.
 
 ## Where the levels lead
 
-You started with one bot and one function, added a toolkit and saved state, then structured many turns with functional prompts, ran them in parallel, moved into the CLI, and finally let a bot write code for you. Start at whatever level your task needs and climb only as far as it asks you to.
+You started with one bot and one function, added a toolkit and saved state, then structured many turns with functional prompts, ran them in parallel, and moved into the CLI. Start at whatever level your task needs and climb only as far as it asks you to.

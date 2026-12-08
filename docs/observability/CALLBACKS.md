@@ -470,7 +470,8 @@ class ProductionCallbacks(BotCallbacks):
         pass
 
 # Use composite callbacks for production
-from bots.observability.callbacks import CompositeCallbacks
+# (CompositeCallbacks is the class defined in "Combining Multiple Callbacks" above;
+#  it is not part of bots.observability)
 
 callbacks = CompositeCallbacks([
     OpenTelemetryCallbacks(),

@@ -40,7 +40,10 @@ def main():
     if bot:
         print(f"Bot name: {bot.name}")
         print(f"Model: {bot.model_engine}")
-        print(f"Conversation depth: {len(bot.conversation.get_path_to_root())}")
+        depth, node = 0, bot.conversation
+        while node.parent:
+            depth, node = depth + 1, node.parent
+        print(f"Conversation depth: {depth}")
 
     # Example 5: Configuration
     print("\n--- Example 5: Configuration ---")

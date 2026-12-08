@@ -9,6 +9,7 @@ Everything here lives in one module. The examples assume you've imported it and 
 ```python
 import bots
 import bots.flows.functional_prompts as fp
+from bots.foundation.base import ConversationNode
 
 bot = bots.AnthropicBot()
 ```
@@ -156,14 +157,18 @@ def summarize_with_bot(responses, nodes):
     reply = combiner.respond(
         f"Merge these reviews into one prioritized list of actions:\n\n{joined}"
     )
-    return reply, combiner.conversation
+    # Return a fresh, unattached node: recombine attaches it to `bot` at its
+    # current position, alongside the branches.
+    return reply, ConversationNode(content=reply, role="assistant")
 
 final, node = fp.recombine(bot, responses, nodes, summarize_with_bot)
 ```
 
+A recombinator returns `(text, node)`. If the node has no parent, `recombine` attaches it as a new reply at the bot's current position and moves the bot there. If it returns a node already in the bot's tree (the built-in recombinators return `nodes[0]`), the bot simply moves to that node.
+
 ## broadcast_to_leaves: one prompt to every endpoint
 
-After you've grown a tree with several branches, `broadcast_to_leaves` sends the same prompt to every leaf at once. It's the natural follow-up to a branching workflow: build several files in parallel, then broadcast "add error handling and tests" to all of them. The `skip` argument takes a list of substrings; any leaf whose content matches is left alone.
+After you've grown a tree with several branches, `broadcast_to_leaves` sends the same prompt to every leaf at once. It's the natural follow-up to a branching workflow: build several files in parallel, then broadcast "add error handling and tests" to all of them. The `skip` argument takes a list of labels; any leaf carrying one of those labels (exact match) is left alone.
 
 ```python
 fp.broadcast_to_leaves(
@@ -271,8 +276,11 @@ def solved(bot):
     The judge's last answer is the parent of the guesser's current node, since
     the continue prompt became the guesser's most recent prompt.
     """
+    solved.turns += 1
     judges_answer = bot.conversation.parent.content if bot.conversation.parent else ""
-    return "you got it" in judges_answer.lower() or bot.conversation._node_count() > 40
+    return "you got it" in judges_answer.lower() or solved.turns > 20
+
+solved.turns = 0  # safety cap: a simple counter of how many times the condition ran
 
 def show(responses, nodes):
     """Callback: print the exchange after each turn."""

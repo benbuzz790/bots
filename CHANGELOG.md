@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+- Moved the piano synthesizer and the `@lazy` decorators out to separate repositories; `@lazy` now lives in `lazy-impl` (#264).
+- Refactored `meta_tools`: simpler `message_bot`, and `initialize_file_bot` takes a model choice (#267).
+- Rewrote the README and the primers as narrative prose (#269).
+- Added `bots/foundation/models.py` as the single source of truth for models, with "latest" aliases resolved from the Anthropic models API; `model_registry` is now a view built from it, plus the `update_model_registry` script and the `validate_models_hook` pre-commit hook (#270).
+
 ## [3.0.0] - 2025-10-03
 
 ### Major Release - 248 commits since v2.0.0
