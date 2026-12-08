@@ -149,12 +149,20 @@ def web_search(question: str) -> str:
                     elif hasattr(block, "type") and block.type == "web_search_tool_result":
                         if hasattr(block, "content") and block.content:
                             for item in block.content:
-                                if isinstance(item, dict) and item.get("type") == "web_search_result":
+                                # The SDK returns objects; older/raw responses use dicts.
+                                if isinstance(item, dict):
+                                    get = item.get
+                                else:
+
+                                    def get(key, default=None, _item=item):
+                                        return getattr(_item, key, default)
+
+                                if get("type") == "web_search_result":
                                     search_results.append(
                                         {
-                                            "title": item.get("title", "No title"),
-                                            "url": item.get("url", "No URL"),
-                                            "age": item.get("page_age", "Unknown age"),
+                                            "title": get("title") or "No title",
+                                            "url": get("url") or "No URL",
+                                            "age": get("page_age") or "Unknown age",
                                         }
                                     )
 

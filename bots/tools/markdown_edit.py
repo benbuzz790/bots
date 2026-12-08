@@ -359,6 +359,11 @@ def _replace_section(lines: List[str], heading: HeadingNode, new_content: str) -
     """
     new_lines = new_content.splitlines()
 
+    # If the new content brings its own subsections, it replaces the whole section,
+    # subsections included; otherwise the existing subsections would be duplicated.
+    if any(h.level > heading.level for h in _parse_markdown_structure(new_content)):
+        return lines[: heading.start_line] + new_lines + lines[heading.end_line + 1 :]
+
     # Find where the section content ends (before any child headings)
     # We want to replace only the heading and its direct content, not child sections
     content_end_line = heading.end_line
@@ -470,10 +475,17 @@ def _insert_after_pattern(lines: List[str], line_index: int, new_content: str) -
     return lines[:insert_pos] + new_lines + lines[insert_pos:]
 
 
-def _check_for_duplicate_headings(lines: List[str], new_content: str, target_heading: Optional[HeadingNode]) -> List[str]:
+def _check_for_duplicate_headings(
+    lines: List[str], new_content: str, target_heading: Optional[HeadingNode], delete_a_lot: bool = False
+) -> List[str]:
     """
     Check if new content contains headings that already exist in the target section.
     Remove duplicates from the existing content before insertion.
+
+    A duplicate is an existing heading with the same title and level as one of the
+    top-level headings of the new content (within the target section, if given).
+    Its subsections go with it. Raises ValueError if more than 100 lines would be
+    removed and delete_a_lot is False.
 
     Returns modified lines with duplicates removed.
     """
@@ -482,7 +494,10 @@ def _check_for_duplicate_headings(lines: List[str], new_content: str, target_hea
     if not new_headings:
         return lines
 
-    new_titles = {h.title for h in new_headings}
+    # Only the outermost headings of the new content define duplicates; their
+    # children are replaced along with them.
+    top_level = min(h.level for h in new_headings)
+    new_keys = {(h.level, h.title) for h in new_headings if h.level == top_level}
 
     # Parse existing headings
     existing_headings = _parse_markdown_structure("\n".join(lines))
@@ -490,15 +505,26 @@ def _check_for_duplicate_headings(lines: List[str], new_content: str, target_hea
     # Find headings to remove (within target section if specified)
     headings_to_remove = []
     for heading in existing_headings:
-        if heading.title in new_titles:
-            # If we have a target section, only remove duplicates within that section
-            if target_heading:
-                if heading.start_line >= target_heading.start_line and heading.end_line <= target_heading.end_line:
-                    headings_to_remove.append(heading)
-            else:
-                headings_to_remove.append(heading)
+        if (heading.level, heading.title) not in new_keys:
+            continue
+        # If we have a target section, only remove duplicates within that section
+        if target_heading and not (
+            heading.start_line > target_heading.start_line and heading.end_line <= target_heading.end_line
+        ):
+            continue
+        # Skip headings already inside a section being removed (avoids overlapping deletes)
+        if any(h.start_line <= heading.start_line <= h.end_line for h in headings_to_remove):
+            continue
+        headings_to_remove.append(heading)
 
-    # Remove headings in reverse order to maintain line indices
+    lines_removed = sum(h.end_line - h.start_line + 1 for h in headings_to_remove)
+    if lines_removed > 100 and not delete_a_lot:
+        raise ValueError(
+            f"Safety check: replacing duplicate sections would delete {lines_removed} lines. "
+            + "If intentional, set delete_a_lot=True."
+        )
+
+    # Remove headings in reverse order to maintain line indices (ranges don't overlap)
     for heading in reversed(headings_to_remove):
         lines = _delete_section(lines, heading)
 
@@ -730,7 +756,7 @@ def markdown_edit(target_scope: str, content: str, *, coscope_with: str | None =
         # Handle __FILE_START__
         if coscope_with == "__FILE_START__":
             # Check for duplicates and remove them
-            lines = _check_for_duplicate_headings(lines, content, None)
+            lines = _check_for_duplicate_headings(lines, content, None, delete_a_lot)
             modified_lines = _insert_at_file_start(lines, content)
             _write_file_bom_safe(abs_path, _join_lines_preserve_trailing_newline(modified_lines, original_content))
             return f"Content inserted at start of '{abs_path}'."
@@ -738,7 +764,7 @@ def markdown_edit(target_scope: str, content: str, *, coscope_with: str | None =
         # Handle __FILE_END__
         if coscope_with == "__FILE_END__":
             # Check for duplicates and remove them
-            lines = _check_for_duplicate_headings(lines, content, None)
+            lines = _check_for_duplicate_headings(lines, content, None, delete_a_lot)
             modified_lines = _insert_at_file_end(lines, content)
             _write_file_bom_safe(abs_path, _join_lines_preserve_trailing_newline(modified_lines, original_content))
             return f"Content inserted at end of '{abs_path}'."
@@ -801,7 +827,7 @@ def markdown_edit(target_scope: str, content: str, *, coscope_with: str | None =
                         return _process_error(ValueError(f"Heading not found: {coscope_with}"))
 
                     # Check for duplicates and remove them
-                    lines = _check_for_duplicate_headings(lines, content, target_heading)
+                    lines = _check_for_duplicate_headings(lines, content, target_heading, delete_a_lot)
 
                     # Re-resolve target_heading after lines have been modified
                     target_heading = _re_resolve_heading(lines, insert_after_elements)
@@ -854,7 +880,7 @@ def markdown_edit(target_scope: str, content: str, *, coscope_with: str | None =
                     return _process_error(ValueError(f"Pattern not found in section: {coscope_with}"))
 
                 # Check for duplicates
-                lines = _check_for_duplicate_headings(lines, content, target_heading)
+                lines = _check_for_duplicate_headings(lines, content, target_heading, delete_a_lot)
 
                 # Re-resolve target_heading after lines have been modified
                 target_heading = _re_resolve_heading(lines, path_elements)
@@ -898,7 +924,7 @@ def markdown_edit(target_scope: str, content: str, *, coscope_with: str | None =
                     )
 
                 # Check for duplicates
-                lines = _check_for_duplicate_headings(lines, content, target_heading)
+                lines = _check_for_duplicate_headings(lines, content, target_heading, delete_a_lot)
 
                 # Re-resolve both headings after lines have been modified
                 target_heading = _re_resolve_heading(lines, path_elements)

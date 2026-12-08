@@ -214,13 +214,18 @@ def branch_self(
             def execute_branch(prompt, idx):
                 """Execute a single branch and return the response, node, and index."""
                 try:
-                    # Create a deep copy of the bot for this branch
-                    branch_bot = copy.deepcopy(bot)
+                    # Create a deep copy of the bot for this branch. Copy under the lock so
+                    # a parallel branch can't graft onto the tree while it is being copied.
+                    with replies_lock:
+                        branch_bot = copy.deepcopy(bot)
                     branch_bot.autosave = False
 
                     # Callbacks are preserved by deepcopy
                     # Store the branching point (branch_bot.conversation is at same point as bot.conversation)
                     branching_node = branch_bot.conversation
+                    # The copy already holds every reply the parent node had (including
+                    # branches grafted earlier); only replies added after this point are ours.
+                    existing_reply_count = len(branching_node.replies)
 
                     # Ensure clean tool handler state for branch
                     if hasattr(branch_bot, "tool_handler") and branch_bot.tool_handler:
@@ -237,9 +242,10 @@ def branch_self(
 
                     # Stitch completed conversation back onto parent bot conversation
                     # Thread-safe mutation with lock
+                    new_nodes = branching_node.replies[existing_reply_count:]
                     with replies_lock:
-                        parent_bot_node.replies.extend(branching_node.replies)
-                        for node in branching_node.replies:
+                        parent_bot_node.replies.extend(new_nodes)
+                        for node in new_nodes:
                             node.parent = parent_bot_node
 
                     return response, branch_bot.conversation, idx
@@ -277,6 +283,11 @@ def branch_self(
                 # Before removing dummy_node, preserve any branch replies that were attached to it
                 # Iterate over dummy_node's replies and move them to original_node
                 for child in list(dummy_node.replies):  # Use list() to avoid modification during iteration
+                    # The branch's first node now hangs directly off the tool_use node, so it
+                    # needs the tool_results the dummy node carried, or continuing in that
+                    # branch would send a tool_use with no tool_result.
+                    if child.role == "user" and not child.tool_results:
+                        child.tool_results = [dict(r) for r in dummy_node.tool_results]
                     # Update parent reference to point to original_node
                     child.parent = original_node
                     # Add child to original_node's replies
@@ -773,6 +784,24 @@ def subagent(tasks: str, max_iterations: str = "20", _bot: Optional[Bot] = None)
         subagent_bot = copy.deepcopy(bot)
         subagent_bot.autosave = False
 
+        # The copy sits on the assistant node that called this tool. Like branch_self,
+        # give every tool call on that node a placeholder result, so the subagent's first
+        # message carries the tool_results the API requires after a tool_use.
+        branching_node = subagent_bot.conversation
+        existing_reply_count = len(branching_node.replies)
+        if branching_node.tool_calls:
+            answered = {r.get("tool_use_id") for r in branching_node.pending_results}
+            for tool_call in branching_node.tool_calls:
+                if tool_call.get("id") in answered:
+                    continue
+                if tool_call.get("name") == "subagent":
+                    placeholder = "Subagent in progress..."
+                else:
+                    placeholder = "[Parallel tool execution - result pending]"
+                branching_node.pending_results.append(
+                    subagent_bot.tool_handler.generate_response_schema(tool_call, placeholder)
+                )
+
         responses = []
         for i, task in enumerate(task_list, 1):
             # Execute task
@@ -786,9 +815,12 @@ def subagent(tasks: str, max_iterations: str = "20", _bot: Optional[Bot] = None)
                 responses.append(response)
                 iterations += 1
 
-        # Stitch subagent conversation back to main bot
-        bot.conversation.replies.extend(subagent_bot.conversation.replies)
-        for node in subagent_bot.conversation.replies:
+        # Stitch the subagent's work (the nodes it added at the branching point) back
+        # onto the main bot. subagent_bot.conversation is now the final leaf, so its
+        # replies are empty; use the branching node recorded before the work started.
+        new_nodes = branching_node.replies[existing_reply_count:]
+        bot.conversation.replies.extend(new_nodes)
+        for node in new_nodes:
             node.parent = bot.conversation
 
         return f"Completed {len(task_list)} tasks. Final response:\n\n{responses[-1]}"

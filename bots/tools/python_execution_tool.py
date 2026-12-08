@@ -1,6 +1,7 @@
 import ast
 import os
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
@@ -31,7 +32,8 @@ def execute_python(code: str, timeout: int = 300) -> str:
     """
 
     def create_wrapper_ast():
-        wrapper_code = textwrap.dedent("""
+        wrapper_code = textwrap.dedent(
+            """
             import os
             import sys
             import traceback
@@ -53,7 +55,8 @@ def execute_python(code: str, timeout: int = 300) -> str:
                     print(f"An error occurred: {str(error)}", file=sys.stderr)
                     traceback.print_exc(file=sys.stderr)
                     sys.exit(1)
-            """)
+            """
+        )
         return ast.parse(wrapper_code)
 
     def insert_code_into_wrapper(wrapper_ast, code_ast, timeout_value):
@@ -64,7 +67,17 @@ def execute_python(code: str, timeout: int = 300) -> str:
 
         nodes = wrapper_ast.body
         main_func = next((node for node in nodes if is_main_func(node)))
-        main_func.body = code_ast.body
+        # `from x import *` is only legal at module level, so hoist those
+        # top-level statements out of main() and place them just before it.
+        star_imports = [
+            node
+            for node in code_ast.body
+            if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
+        ]
+        body = [node for node in code_ast.body if node not in star_imports]
+        main_func.body = body or [ast.Pass()]
+        main_index = nodes.index(main_func)
+        nodes[main_index:main_index] = star_imports
         return wrapper_ast
 
     if not isinstance(timeout, int) or timeout <= 0:
@@ -85,7 +98,7 @@ def execute_python(code: str, timeout: int = 300) -> str:
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         process = subprocess.Popen(
-            ["python", temp_file_name],
+            [sys.executable, temp_file_name],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
