@@ -571,6 +571,22 @@ class ModuleLoadError(ToolHandlerError):
     """
 
 
+def _defined_in(obj: Any, namespace: Dict[str, Any]) -> bool:
+    """True if obj was created by code run in this module namespace, not imported into it.
+
+    Only such objects may be tagged with that module's __module_context__. Tagging an
+    imported object (e.g. bots.tools.code_tools.view pulled into a tool module) would
+    mutate the real, process-wide object, and a later add_tool() of it would trust the
+    stale tag and never record the module the save needs.
+    """
+    target = inspect.unwrap(obj) if callable(obj) else obj
+    globals_ = getattr(target, "__globals__", None)
+    if globals_ is not None:
+        return globals_ is namespace
+    module_name = namespace.get("__name__")
+    return module_name is not None and getattr(target, "__module__", None) == module_name
+
+
 class ToolHandler(ABC):
     """Abstract base class for managing bot tool operations.
 
@@ -1468,6 +1484,12 @@ class ToolHandler(ABC):
                 # This is a dynamic function - store it directly without creating a wrapper
                 # The serialization/deserialization will handle it during save/load
                 pass  # Keep the original function as-is
+        else:
+            # A context made elsewhere (another handler, or a loaded bot) must also be
+            # recorded here, or save() lists the tool under a module it never writes.
+            module_context = func.__module_context__
+            if module_context.file_path not in self.modules:
+                self.modules[module_context.file_path] = module_context
 
         # Check if a tool with this name already exists and replace it
         tool_name = func.__name__
@@ -1736,7 +1758,7 @@ class ToolHandler(ABC):
                 )
                 self.modules[dynamic_module.__file__] = module_context
                 for name, func in inspect.getmembers(dynamic_module, inspect.isfunction):
-                    if not name.startswith("_"):
+                    if not name.startswith("_") and _defined_in(func, dynamic_module.__dict__):
                         func.__module_context__ = module_context
                         self.add_tool(func)
             except Exception as e:
@@ -2467,15 +2489,19 @@ class ToolHandler(ABC):
                     if (original_path_matches or remapped_path_matches) and func_name in module.__dict__:
                         func = module.__dict__[func_name]
                         if callable(func):
-                            func.__module_context__ = module_context
+                            if _defined_in(func, module.__dict__):
+                                func.__module_context__ = module_context
                             handler.function_map[func_name] = func
 
                 # Store all callable functions from this module for registry restoration
                 for name, obj in module.__dict__.items():
                     if callable(obj) and not name.startswith("_"):
                         try:
-                            # Try to set module context - some objects (like typing._SpecialForm) don't allow it
-                            obj.__module_context__ = module_context
+                            # Tag only what this module defined: imported callables are shared,
+                            # process-wide objects (see _defined_in).
+                            if _defined_in(obj, module.__dict__):
+                                # Some objects (like typing._SpecialForm) don't allow it
+                                obj.__module_context__ = module_context
                             all_module_functions[name] = obj
                         except (AttributeError, TypeError):
                             # Skip objects that don't allow attribute assignment
