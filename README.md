@@ -191,7 +191,7 @@ from bots import AnthropicBot, Engines
 from bots.flows.functional_prompts import prompt_while
 
 word = input("Pick a thing: ")
-guesser = AnthropicBot(model_engine=Engines.CLAUDE45_SONNET, temperature=1.0)
+guesser = AnthropicBot(model_engine=Engines.CLAUDE46_SONNET, temperature=1.0)
 
 def judge(bot, iteration):
     """Continue prompt: a fresh judge bot answers the guesser's latest question."""

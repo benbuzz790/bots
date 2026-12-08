@@ -18,7 +18,7 @@ layers. All commonly used components are imported here for convenient access.
 Note:
     For experimental LLM-powered code generation decorators (@lazy, @lazy_fn, @lazy_class),
     see: https://github.com/benbuzz790/lazy-impl
-    Install with: pip install lazy-impl
+    Install with: pip install git+https://github.com/benbuzz790/lazy-impl.git
 
 Example Usage:
     >>> from bots import AnthropicBot

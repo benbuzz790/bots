@@ -69,13 +69,9 @@ The library's functional prompts are available without code through `/fp`, which
 
 ```text
 You: /fp
-System: Choose a functional prompt:
-  1. single_prompt
-  2. chain
-  3. branch
+System: Available functional prompts:
   ...
-  9. par_branch_while
-You: 9
+Select functional prompt (number or name): par_branch_while
 System: Enter prompts (one per line, blank line to finish):
   Create a Flask endpoint for users
   Create a Flask endpoint for products

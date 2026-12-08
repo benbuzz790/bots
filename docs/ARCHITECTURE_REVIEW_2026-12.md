@@ -73,7 +73,8 @@ Each step can be released on its own and is tested before the next one starts.
 
 1. **Move code with no behaviour change.**
    - Move `decorators.py` from `dev/` into `core/tools.py`, leaving a re-export behind.
-   - Delete `cli.py.bak`, `python_editing_tools.py` (after checking its users), the unfinished `cli_frontend`/`cli_modules`, and about 400 lines of dead code in `python_edit.py`.
+   - Delete `cli.py.bak`, `python_editing_tools.py` (after checking its users), the unfinished `cli_modules`, and about 400 lines of dead code in `python_edit.py`.
+   - Keep `bots/dev/cli_frontend.py` importable: `docs/CLI_FRONTEND_GUIDE.md` and the frontend tests import from it. If its contents move, leave a re-export module at that path.
    - Delete the stale `build/__editable__…` folder on disk.
 2. **One agent loop (Item 8, widened).** Write `ProviderAdapter` and move each provider onto it, one at a time, behind the existing tests. Add a contract test that runs the same scripted two-round tool conversation through every adapter with a mock transport. That one test would have caught the OpenAI and Gemini bugs.
 3. **Build the tool schema from type hints.** Every tool gets the same conversion of its arguments, so `toolify` is no longer optional. This is also most of what an MCP server needs (Item 13 phase 2), since MCP tool schemas are the same JSON Schema.

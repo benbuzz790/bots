@@ -1093,7 +1093,16 @@ def _save_temp_copy(bot: Bot) -> str:
     """
     fd, path = tempfile.mkstemp(suffix=".bot", prefix="bots_par_")
     os.close(fd)
-    return bot.save(path)
+    try:
+        return bot.save(path)
+    except BaseException:
+        # The caller never learns the path, so it can't clean up: remove the
+        # (possibly partial) file here, then let the failure through.
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
 
 
 def _cleanup_temp_copy(bot: Bot, temp_file: Optional[str], original_filename: Any, original_autosave: bool) -> None:

@@ -64,6 +64,11 @@ class ModelSpec:
     alias_for: Optional[str] = None
     supports_temperature: bool = True
     latest_of: Optional[str] = None  # family name ("haiku", ...) for "latest" shortcuts
+    # Tiered pricing: prompts larger than long_context_threshold tokens are billed at
+    # the *_long rates (input, output and cache alike) instead of cost_input/cost_output.
+    long_context_threshold: Optional[int] = None
+    cost_input_long: Optional[float] = None
+    cost_output_long: Optional[float] = None
 
     def to_info(self) -> Dict[str, Any]:
         """Return the legacy registry dict (flags included only when set)."""
@@ -74,7 +79,16 @@ class ModelSpec:
             "cost_input": self.cost_input,
             "cost_output": self.cost_output,
         }
-        for key in ("deprecated", "retired", "retirement_date", "alias_for", "latest_of"):
+        for key in (
+            "deprecated",
+            "retired",
+            "retirement_date",
+            "alias_for",
+            "latest_of",
+            "long_context_threshold",
+            "cost_input_long",
+            "cost_output_long",
+        ):
             value = getattr(self, key)
             if value:
                 info[key] = value
@@ -180,8 +194,19 @@ class Model(str, Enum):
     CLAUDE48_OPUS = _spec("claude-opus-4-8", "anthropic", 3, 128_000, 5.00, 25.00, supports_temperature=False)
     CLAUDE5_SONNET = _spec("claude-sonnet-5", "anthropic", 2, 128_000, 2.00, 10.00, supports_temperature=False)
     CLAUDE5_OPUS = _spec("claude-opus-5", "anthropic", 3, 128_000, 5.00, 25.00, supports_temperature=False)
-    # Haiku 5.5: $0.10/$0.50 for prompts up to 100K tokens ($0.50/$2.50 beyond).
-    CLAUDE55_HAIKU = _spec("claude-haiku-5-5", "anthropic", 1, 128_000, 0.10, 0.50, supports_temperature=False)
+    # Haiku 5.5: $0.10/$0.50 for prompts up to 100K tokens, $0.50/$2.50 beyond.
+    CLAUDE55_HAIKU = _spec(
+        "claude-haiku-5-5",
+        "anthropic",
+        1,
+        128_000,
+        0.10,
+        0.50,
+        supports_temperature=False,
+        long_context_threshold=100_000,
+        cost_input_long=0.50,
+        cost_output_long=2.50,
+    )
     CLAUDE55_SONNET = _spec("claude-sonnet-5-5", "anthropic", 2, 128_000, 2.00, 10.00, supports_temperature=False)
     CLAUDE55_OPUS = _spec("claude-opus-5-5", "anthropic", 3, 128_000, 4.00, 20.00, supports_temperature=False)
     CLAUDE35_HAIKU_LATEST = _spec(

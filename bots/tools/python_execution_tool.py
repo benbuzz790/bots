@@ -19,6 +19,22 @@ def _get_unique_filename(base_name, extension=""):
     return f"{base_name}_{pid}_{timestamp}{extension}"
 
 
+# Runtime equivalent of `from <module> import *` that works inside a function body:
+# honours __all__, else takes every public name, and writes them to the module globals.
+_STAR_IMPORT_TEMPLATE = """
+__star_module = __import__("importlib").import_module({module})
+globals().update(
+    {{
+        __star_name: getattr(__star_module, __star_name)
+        for __star_name in getattr(
+            __star_module, "__all__", [n for n in dir(__star_module) if not n.startswith("_")]
+        )
+    }}
+)
+del __star_module
+"""
+
+
 @toolify()
 def execute_python(code: str, timeout: int = 300) -> str:
     """
@@ -65,17 +81,27 @@ def execute_python(code: str, timeout: int = 300) -> str:
 
         nodes = wrapper_ast.body
         main_func = next((node for node in nodes if is_main_func(node)))
-        # `from x import *` is only legal at module level, so hoist those
-        # top-level statements out of main() and place them just before it.
-        star_imports = [
-            node
-            for node in code_ast.body
-            if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
-        ]
-        body = [node for node in code_ast.body if node not in star_imports]
+        # `from x import *` is only legal at module level, but the code runs inside
+        # main(). Replace each absolute star import, in place, with an equivalent that
+        # loads the names into the module globals, so statements keep their order
+        # (a later star import can't shadow names used before it). Relative star
+        # imports (rare, and unresolvable from a temp script) are still hoisted.
+        body = []
+        hoisted = []
+        for node in code_ast.body:
+            if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names):
+                if node.level == 0 and node.module:
+                    replacement = ast.parse(_STAR_IMPORT_TEMPLATE.format(module=repr(node.module))).body
+                    for new_node in replacement:
+                        ast.copy_location(new_node, node)
+                    body.extend(replacement)
+                else:
+                    hoisted.append(node)
+            else:
+                body.append(node)
         main_func.body = body or [ast.Pass()]
         main_index = nodes.index(main_func)
-        nodes[main_index:main_index] = star_imports
+        nodes[main_index:main_index] = hoisted
         return wrapper_ast
 
     if not isinstance(timeout, int) or timeout <= 0:

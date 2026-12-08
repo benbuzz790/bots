@@ -35,8 +35,8 @@ def _no_gemini_env_key(monkeypatch):
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
 
 
-def _bot() -> GeminiBot:
-    return GeminiBot(api_key="test-key", autosave=False, enable_tracing=False)
+def _bot(enable_tracing: bool = False) -> GeminiBot:
+    return GeminiBot(api_key="test-key", autosave=False, enable_tracing=enable_tracing)
 
 
 # --- copies keep non-JSON container globals -------------------------------------
@@ -246,7 +246,10 @@ def test_ctrl_c_stores_finished_and_cancelled_results(monkeypatch, tracing, path
         pytest.skip("OpenTelemetry tracer not available")
     monkeypatch.setattr(base_module, "TRACING_AVAILABLE", tracing)
     RAN.clear()
-    bot = _bot()
+    # The tracing flag drives both ToolHandler.exec_requests (TRACING_AVAILABLE) and
+    # Bot._cvsn_respond (the bot's own tracing gate), so both branches of each are covered.
+    bot = _bot(enable_tracing=tracing)
+    assert bot._tracing_enabled is tracing
     bot.add_tools(first, second, third)
     bot.mailbox.client = _FakeClient([_three_calls()])
     if path == "cvsn_respond":

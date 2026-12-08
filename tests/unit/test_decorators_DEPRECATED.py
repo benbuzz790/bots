@@ -2,7 +2,7 @@
 WARNING: These tests are deprecated. The lazy decorators have been moved
 to a separate package: lazy-impl
 To use lazy decorators, install the lazy-impl package:
-    pip install lazy-impl
+    pip install git+https://github.com/benbuzz790/lazy-impl.git
 Then import from lazy_impl instead of bots.dev.decorators:
     from lazy_impl import lazy, lazy_fn, lazy_class
 This file is kept for reference only and will be removed in a future version.

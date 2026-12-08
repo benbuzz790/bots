@@ -5,6 +5,7 @@ This module provides configurable mock implementations that can be used for test
 without making actual API calls to LLM services.
 """
 
+import inspect
 import json
 import re
 import time
@@ -249,7 +250,17 @@ class MockToolHandler(ToolHandler):
                 elif tool_name in self.function_map:
                     # Call the registered function (e.g. one added via add_mock_tool)
                     try:
-                        mock_output = self.function_map[tool_name](**input_kwargs)
+                        func = self.function_map[tool_name]
+                        call_kwargs = input_kwargs
+                        # Same injection as ToolHandler.exec_requests: tools that take _bot get the bot.
+                        try:
+                            takes_bot = "_bot" in inspect.signature(func).parameters
+                        except (TypeError, ValueError):
+                            takes_bot = False
+                        if takes_bot:
+                            call_kwargs = dict(input_kwargs)
+                            call_kwargs["_bot"] = getattr(self, "bot", None)
+                        mock_output = func(**call_kwargs)
                     except Exception as e:
                         response_schema = self.generate_error_schema(request_schema, f"{type(e).__name__}: {e}")
                 else:
@@ -294,11 +305,21 @@ class MockMailbox(Mailbox):
         Args:
             calls: List of tool-call dicts for one response
         """
+        supplied = [call["id"] for call in calls if call.get("id")]
+        duplicates = sorted({i for i in supplied if supplied.count(i) > 1})
+        if duplicates:
+            raise ValueError(f"Duplicate tool call IDs in one batch: {duplicates}")
+        taken = set(supplied)
         batch = []
         for call in calls:
             call = dict(call)
             if not call.get("id"):
+                # Skip generated IDs that a supplied ID already uses; tool results are
+                # matched by ID, so a collision would drop one call's result.
+                while f"mock_call_{self._tool_call_counter}" in taken:
+                    self._tool_call_counter += 1
                 call["id"] = f"mock_call_{self._tool_call_counter}"
+                taken.add(call["id"])
                 self._tool_call_counter += 1
             call.setdefault("parameters", {})
             batch.append(call)
@@ -580,6 +601,9 @@ class MockBot(Bot):
             enable_tracing=enable_tracing,  # Pass through tracing parameter
             callbacks=callbacks,  # Pass through callbacks parameter
         )
+
+        # Let tools that take _bot receive this bot (as provider bots do).
+        self.tool_handler.bot = self
 
         # Additional mock-specific attributes
         self._response_count = 0

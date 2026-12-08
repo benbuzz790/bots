@@ -9,7 +9,6 @@ Everything here lives in one module. The examples assume you've imported it and 
 ```python
 import bots
 import bots.flows.functional_prompts as fp
-from bots.foundation.base import ConversationNode
 
 bot = bots.AnthropicBot()
 ```
@@ -158,8 +157,9 @@ def summarize_with_bot(responses, nodes):
         f"Merge these reviews into one prioritized list of actions:\n\n{joined}"
     )
     # Return a fresh, unattached node: recombine attaches it to `bot` at its
-    # current position, alongside the branches.
-    return reply, ConversationNode(content=reply, role="assistant")
+    # current position, alongside the branches. Use the bot's own node class
+    # (e.g. AnthropicNode) so later replies keep provider-specific handling.
+    return reply, type(bot.conversation)(content=reply, role="assistant")
 
 final, node = fp.recombine(bot, responses, nodes, summarize_with_bot)
 ```

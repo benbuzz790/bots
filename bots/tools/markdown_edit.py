@@ -495,9 +495,15 @@ def _check_for_duplicate_headings(
         return lines
 
     # Only the outermost headings of the new content define duplicates; their
-    # children are replaced along with them.
-    top_level = min(h.level for h in new_headings)
-    new_keys = {(h.level, h.title) for h in new_headings if h.level == top_level}
+    # children are replaced along with them. A heading is outermost when no earlier
+    # heading in the new content is its parent (has a smaller level), so "## A"
+    # followed by "# B" makes both outermost.
+    new_keys = set()
+    min_level_so_far = None
+    for h in sorted(new_headings, key=lambda node: node.start_line):
+        if min_level_so_far is None or h.level <= min_level_so_far:
+            new_keys.add((h.level, h.title))
+        min_level_so_far = h.level if min_level_so_far is None else min(min_level_so_far, h.level)
 
     # Parse existing headings
     existing_headings = _parse_markdown_structure("\n".join(lines))

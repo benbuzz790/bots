@@ -32,7 +32,7 @@ Example:
 Note:
     For experimental LLM-powered code generation decorators (@lazy, @lazy_fn, @lazy_class),
     see: https://github.com/benbuzz790/lazy-impl
-    Install with: pip install lazy-impl
+    Install with: pip install git+https://github.com/benbuzz790/lazy-impl.git
 """
 
 import ast
@@ -98,7 +98,7 @@ logger.addFilter(NoHTTPFilter())
 def lazy_fn(prompt=None, bot=None, context=None):
     """Deprecated: lazy_fn has been moved to the lazy-impl package.
 
-    Install with: pip install lazy-impl
+    Install with: pip install git+https://github.com/benbuzz790/lazy-impl.git
     Then use: from lazy_impl import lazy_fn
     See: https://github.com/benbuzz790/lazy-impl
     """
@@ -109,7 +109,7 @@ def lazy_fn(prompt=None, bot=None, context=None):
     except ImportError:
         raise ImportError(
             "lazy_fn has been moved to the lazy-impl package.\n"
-            "Install with: pip install lazy-impl\n"
+            "Install with: pip install git+https://github.com/benbuzz790/lazy-impl.git\n"
             "Then use: from lazy_impl import lazy_fn\n"
             "See: https://github.com/benbuzz790/lazy-impl"
         )
@@ -118,7 +118,7 @@ def lazy_fn(prompt=None, bot=None, context=None):
 def lazy_class(prompt=None, bot=None, context=None):
     """Deprecated: lazy_class has been moved to the lazy-impl package.
 
-    Install with: pip install lazy-impl
+    Install with: pip install git+https://github.com/benbuzz790/lazy-impl.git
     Then use: from lazy_impl import lazy_class
     See: https://github.com/benbuzz790/lazy-impl
     """
@@ -129,7 +129,7 @@ def lazy_class(prompt=None, bot=None, context=None):
     except ImportError:
         raise ImportError(
             "lazy_class has been moved to the lazy-impl package.\n"
-            "Install with: pip install lazy-impl\n"
+            "Install with: pip install git+https://github.com/benbuzz790/lazy-impl.git\n"
             "Then use: from lazy_impl import lazy_class\n"
             "See: https://github.com/benbuzz790/lazy-impl"
         )
@@ -285,7 +285,7 @@ def _get_py_interface(file_path: str) -> str:
 def lazy(prompt=None, bot=None, context=None):
     """Deprecated: lazy has been moved to the lazy-impl package.
 
-    Install with: pip install lazy-impl
+    Install with: pip install git+https://github.com/benbuzz790/lazy-impl.git
     Then use: from lazy_impl import lazy
     See: https://github.com/benbuzz790/lazy-impl
     """
@@ -296,7 +296,7 @@ def lazy(prompt=None, bot=None, context=None):
     except ImportError:
         raise ImportError(
             "lazy has been moved to the lazy-impl package.\n"
-            "Install with: pip install lazy-impl\n"
+            "Install with: pip install git+https://github.com/benbuzz790/lazy-impl.git\n"
             "Then use: from lazy_impl import lazy\n"
             "See: https://github.com/benbuzz790/lazy-impl"
         )
