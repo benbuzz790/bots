@@ -105,6 +105,21 @@ class LoggingFrontend(CLIFrontend):
         return confirmed
 
 
+def _log_turn_tools(frontend: CLIFrontend, handler, previous_results: list) -> None:
+    """Log the tool calls and results the current turn produced.
+
+    Results are compared by identity with those present before the turn, so a turn
+    that failed before running any tool doesn't replay the previous turn's tools.
+    """
+    previous_ids = {id(result) for result in previous_results}
+    for request, result in zip(handler.get_requests(), handler.get_results()):
+        if id(result) in previous_ids:
+            continue
+        name, args = handler.tool_name_and_input(request)
+        frontend.display_tool_call(name or "?", args)
+        frontend.display_tool_result(name or "?", str(result.get("content", result)))
+
+
 def run_logged_session(bot: Bot, frontend: CLIFrontend) -> None:
     """Chat with ``bot`` until the user types /exit, routing all I/O through ``frontend``."""
     frontend.display_system("Type /exit to quit.")
@@ -117,17 +132,19 @@ def run_logged_session(bot: Bot, frontend: CLIFrontend) -> None:
             continue
         if user_input.lower() in EXIT_COMMANDS:
             break
+        handler = bot.tool_handler
+        # Results left over from the previous turn; kept so they are not replayed.
+        previous_results = list(handler.get_results())
         try:
             reply = bot.respond(user_input)
         except Exception as e:  # keep the session alive on API errors
+            # respond() can fail after running tools (e.g. the autosave after them);
+            # log what this turn ran before the error.
+            _log_turn_tools(frontend, handler, previous_results)
             frontend.display_error(str(e))
             continue
         # respond() runs any tool calls itself; report them after the fact.
-        handler = bot.tool_handler
-        for request, result in zip(handler.get_requests(), handler.get_results()):
-            name, args = handler.tool_name_and_input(request)
-            frontend.display_tool_call(name or "?", args)
-            frontend.display_tool_result(name or "?", str(result.get("content", result)))
+        _log_turn_tools(frontend, handler, previous_results)
         frontend.display_message("assistant", reply)
     frontend.display_system("Session ended.")
 

@@ -30,12 +30,12 @@ class TestLogErrorToFile:
         text = (log_dir / "error_log.txt").read_text(encoding="utf-8")
         assert "args=(1,)" in text and "kwargs={'a': 2}" in text
 
-    def test_log_errors_logs_error_prefix_results(self, log_dir):
+    def test_log_errors_logs_tool_failed_results(self, log_dir):
         @log_errors
         def tool():
-            return "Error: file not found"
+            return "Tool Failed: file not found"
 
-        assert tool() == "Error: file not found"
+        assert tool() == "Tool Failed: file not found"
         assert "file not found" in (log_dir / "error_log.txt").read_text(encoding="utf-8")
 
 

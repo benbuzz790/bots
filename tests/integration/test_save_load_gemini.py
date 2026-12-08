@@ -202,12 +202,16 @@ class TestGeminiSpecificFeatures(unittest.TestCase):
             GeminiMailbox(api_key="explicit_key")
             mock_client.assert_called_with(api_key="explicit_key")
 
-        # Test missing API key
+        # Missing API key: building the mailbox is fine (copies and loads build one before
+        # the bot's key is set); the error comes when it would first talk to the API.
         with patch.dict(os.environ, {}, clear=True):
-            with self.assertRaises(ValueError):
-                from bots.foundation.gemini_bots import GeminiMailbox
+            from types import SimpleNamespace
 
-                GeminiMailbox()
+            from bots.foundation.gemini_bots import GeminiMailbox
+
+            mailbox = GeminiMailbox()
+            with self.assertRaises(ValueError):
+                mailbox._ensure_client(SimpleNamespace(api_key=None))
 
 
 class TestGeminiIntegration(unittest.TestCase):

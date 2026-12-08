@@ -46,7 +46,7 @@ import traceback
 import types
 import typing
 from functools import wraps
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 
 class ToolExecutionError(Exception):
@@ -367,15 +367,19 @@ def debug_on_error(func: Callable) -> Callable:
     return wrapper
 
 
-def log_errors(func: Callable) -> Callable:
-    """Decorator that logs errors to a file when a function raises an exception or returns a tool error.
+def log_errors(func: Optional[Callable] = None, *, log_arguments: bool = False) -> Callable:
+    """Decorator that logs a function's failures to 'error_log.txt'.
 
-    This decorator captures both exceptions and return values that start with "Tool Failed:"
-    (the standard error format from @toolify), logging them to 'error_log.txt' in the same
-    directory as this decorators module via _log_error_to_file(func.__name__, ...).
+    A failure is an exception, or a return value that starts with "Tool Failed:", the
+    explicit failure status @toolify returns. Other output is never treated as a
+    failure, even if it starts with "Error:" (a successful command can print that).
+
+    The call's arguments (e.g. a raw PowerShell command) are logged only when the
+    caller opts in with log_arguments=True.
 
     Parameters:
         func (Callable): The function to wrap with error logging capabilities
+        log_arguments (bool): Also record the call's arguments in the log
 
     Returns:
         Callable: A wrapped version of the function that logs errors
@@ -386,23 +390,25 @@ def log_errors(func: Callable) -> Callable:
             # Exceptions and "Tool Failed:" return values will be logged
             return "Tool Failed: Something went wrong"
     """
+    if func is None:
+        return functools.partial(log_errors, log_arguments=log_arguments)
 
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
+        logged_args = args if log_arguments else None
+        logged_kwargs = kwargs if log_arguments else None
         try:
             result = func(*args, **kwargs)
 
-            # Check if result is a string that starts with "Tool Failed:" (the specific format from handle_errors)
-            # or "Error:" (the format many tools return on their own)
-            if isinstance(result, str) and result.startswith(("Tool Failed:", "Error:")):
-                _log_error_to_file(func.__name__, f"Function returned error message: {result}", args, kwargs)
+            if isinstance(result, str) and result.startswith("Tool Failed:"):
+                _log_error_to_file(func.__name__, f"Function returned error message: {result}", logged_args, logged_kwargs)
 
             return result
 
         except Exception as e:
             # Log the exception
             error_msg = f"Exception in {func.__name__}: {str(e)}\nTraceback:\n{traceback.format_exc()}"
-            _log_error_to_file(func.__name__, error_msg, args, kwargs)
+            _log_error_to_file(func.__name__, error_msg, logged_args, logged_kwargs)
             # Re-raise the exception
             raise
 
@@ -743,6 +749,6 @@ def _log_error_to_file(function_name: str, error_message: str, args: tuple = Non
         with open(log_file_path, "a", encoding="utf-8") as log_file:
             log_file.write(log_entry)
     except Exception as e:
-        # If we can't write to the log file, at least print to stderr
-        print(f"Failed to write to error log: {e}", file=sys.stderr)
-        print(f"Original error: {log_entry}", file=sys.stderr)
+        # If we can't write to the log file, say so on stderr, without the entry
+        # itself: it can hold the call's raw arguments and output.
+        print(f"Failed to write to error log for {function_name}: {e}", file=sys.stderr)

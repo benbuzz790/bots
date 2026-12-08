@@ -303,10 +303,20 @@ class GeminiMailbox(Mailbox):
     def __init__(self, api_key: Optional[str] = None):
         super().__init__()
         self.api_key = api_key or os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-        if not self.api_key:
+        # Without a key, defer the client to the first send: copies (branch_self, subagent)
+        # and Bot.load build the mailbox before the bot's own api_key is set, like the
+        # Anthropic mailbox, which also reads bot.api_key at send time.
+        self.client = genai.Client(api_key=self.api_key) if self.api_key else None
+
+    def _ensure_client(self, bot: Bot) -> None:
+        """Create the client on first use, from this mailbox's key, the bot's, or the environment."""
+        if self.client is not None:
+            return
+        api_key = self.api_key or getattr(bot, "api_key", None) or os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+        if not api_key:
             raise ValueError("Google Gemini API key not provided.")
-        # Pass api_key directly to Client constructor instead of using configure
-        self.client = genai.Client(api_key=self.api_key)
+        self.api_key = api_key
+        self.client = genai.Client(api_key=api_key)
 
     def send_message(self, bot: Bot) -> Any:
         """Send a message to the Gemini API with metrics tracking.
@@ -317,6 +327,7 @@ class GeminiMailbox(Mailbox):
         Returns:
             The API response object from Gemini
         """
+        self._ensure_client(bot)
         messages = bot.conversation._build_messages()
         tools = bot.tool_handler.tools if bot.tool_handler else None
         tool_decls = []
@@ -424,14 +435,17 @@ class GeminiMailbox(Mailbox):
             if not requests or rounds >= MAX_TOOL_ROUNDS:
                 return (text or "~", "assistant", {})
             bot.conversation = bot.conversation._add_reply(role="assistant", content=text or "~")
-            bot.conversation._add_tool_calls(requests)
+            # Results belong on the node that holds these calls. A tool such as branch_self
+            # can move bot.conversation while it runs (and leave it moved if interrupted).
+            calling_node = bot.conversation
+            calling_node._add_tool_calls(requests)
             try:
                 results = handler.exec_requests()
             except KeyboardInterrupt:
-                # Keep finished and cancelled results on the node, then let Ctrl+C through.
-                bot.conversation._add_tool_results(handler.results)
+                # Keep finished and cancelled results on the calling node, then let Ctrl+C through.
+                calling_node._add_tool_results(handler.results)
                 raise
-            bot.conversation._add_tool_results(results)
+            calling_node._add_tool_results(results)
             handler.clear()
             response = self.send_message(bot)
             rounds += 1

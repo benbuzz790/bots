@@ -7,7 +7,12 @@
 - ID-less Gemini calls with the same name and output got identical result records,
   which ConversationNode merged, so one functionResponse was lost.
 
-No network: Gemini's client is replaced with a scripted fake.
+- Ctrl+C results must land on the node holding the tool calls, even when a tool
+  (e.g. branch_self) has moved bot.conversation.
+- GeminiBot copies and loads must not need a Gemini key in the environment.
+
+No network, no credentials: Gemini keys are removed from the environment and the
+client is replaced with a scripted fake.
 """
 
 import copy
@@ -16,10 +21,18 @@ import json
 import sys
 import textwrap
 
+import pytest
 from google.genai import types
 
 from bots.foundation.base import Bot
 from bots.foundation.gemini_bots import GeminiBot
+
+
+@pytest.fixture(autouse=True)
+def _no_gemini_env_key(monkeypatch):
+    """CI has no Gemini key; run every test here the same way."""
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
 
 
 def _bot() -> GeminiBot:
@@ -50,12 +63,10 @@ def test_deepcopy_keeps_container_globals_json_cannot_write(tmp_path):
         copied = copy.deepcopy(bot)
         assert copied.tool_handler.function_map["lookup"]() == "[1, 2]"
 
-        # Disk saves still drop the set-holding list so save() works.
+        # A disk save of the same bot must still work, and the tool must survive it.
         saved = bot.save(str(tmp_path / "lookup.bot"))
-        with open(saved, encoding="utf-8") as f:
-            data = json.load(f)
-        for details in data["tool_handler"]["modules"].values():
-            assert "LOOKUPS" not in details.get("globals", {})
+        loaded = Bot.load(saved, api_key="test-key")
+        assert loaded.tool_handler.function_map["lookup"]() == "[1, 2]"
     finally:
         sys.modules.pop("review_lookup_tool", None)
 
@@ -184,8 +195,6 @@ def test_gemini_idless_identical_calls_keep_both_results():
 
 # --- Ctrl+C during a tool batch -------------------------------------------------
 
-import pytest  # noqa: E402
-
 import bots.foundation.base as base_module  # noqa: E402
 
 RAN: list = []
@@ -255,3 +264,63 @@ def test_ctrl_c_stores_finished_and_cancelled_results(monkeypatch, tracing, path
     assert "first done" in json.dumps(results["first"])
     assert "Cancelled by user (Ctrl+C)" in json.dumps(results["second"])
     assert "Cancelled by user (Ctrl+C)" in json.dumps(results["third"])
+
+
+def test_ctrl_c_results_go_to_the_calling_node_when_a_tool_moved_the_cursor(monkeypatch):
+    """branch_self moves bot.conversation while it runs; Ctrl+C can leave it moved."""
+
+    def mover(_bot=None) -> str:
+        """Move the cursor to a temporary user node, then get interrupted."""
+        _bot.conversation = _bot.conversation._add_reply(role="user", content="temporary branch")
+        raise KeyboardInterrupt
+
+    bot = _bot()
+    bot.add_tools(mover)
+    bot.mailbox.client = _FakeClient(
+        [
+            types.GenerateContentResponse(
+                candidates=[
+                    types.Candidate(
+                        content=types.Content(
+                            role="model", parts=[types.Part(function_call=types.FunctionCall(name="mover", args={}))]
+                        )
+                    )
+                ]
+            )
+        ]
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        bot.respond("go")
+
+    calling = bot.conversation.parent
+    assert bot.conversation.content == "temporary branch"
+    assert len(calling.tool_calls) == 1
+    assert len(calling.tool_results) == 1
+    assert "Cancelled by user (Ctrl+C)" in json.dumps(calling.tool_results[0])
+    assert not bot.conversation.tool_results
+
+
+# --- GeminiBot copies and loads need no key in the environment -------------------
+
+
+def test_deepcopy_without_env_key_uses_the_bots_key_at_send_time():
+    copied = copy.deepcopy(_bot())
+    assert copied.mailbox.client is None
+    copied.mailbox._ensure_client(copied)
+    assert copied.mailbox.api_key == "test-key"
+    assert copied.mailbox.client is not None
+
+
+def test_load_with_explicit_key_without_env_key(tmp_path):
+    path = _bot().save(str(tmp_path / "plain.bot"))
+    loaded = Bot.load(path, api_key="test-key")
+    loaded.mailbox._ensure_client(loaded)
+    assert loaded.mailbox.api_key == "test-key"
+
+
+def test_send_without_any_key_raises():
+    bot = copy.deepcopy(_bot())
+    bot.api_key = None
+    with pytest.raises(ValueError, match="API key not provided"):
+        bot.mailbox._ensure_client(bot)

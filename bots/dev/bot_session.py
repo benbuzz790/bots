@@ -87,6 +87,7 @@ class BotSession:
         self.last_user_message = None
         self.pending_prefill = None
         self.last_command_response = ""
+        self._chat_notices: List[str] = []
 
         # Initialize handlers
         self.system = SystemHandler()
@@ -191,8 +192,9 @@ class BotSession:
         has_command_at_end = len(parts) > 1 and parts[-1] in self.commands
 
         responses = []
-        # Output the frontend must display itself (chat replies are shown by
-        # the real-time callbacks, so they are not included here).
+        # Output the frontend must display itself. Chat replies are shown by the
+        # real-time callbacks, so they are not included; chat errors, recovery
+        # notices and auto-stash messages are (see _chat_notices).
         command_responses = []
 
         if has_command_at_end:
@@ -205,6 +207,7 @@ class BotSession:
                 chat_response = self._handle_chat(self.context.bot_instance, message)
                 if chat_response:
                     responses.append(chat_response)
+                command_responses.extend(self._chat_notices)
 
             # Then execute the command
             cmd_response = self._handle_command(self.context.bot_instance, command)
@@ -225,6 +228,7 @@ class BotSession:
                 chat_response = self._handle_chat(self.context.bot_instance, user_input)
                 if chat_response:
                     responses.append(chat_response)
+                command_responses.extend(self._chat_notices)
             else:
                 no_bot_msg = "No bot instance. Use /load to load a bot or create one manually."
                 responses.append(no_bot_msg)
@@ -289,7 +293,12 @@ class BotSession:
             return "Unrecognized command. Try /help."
 
     def _handle_chat(self, bot: Bot, user_input: str) -> str:
-        """Handle chat input and return bot response."""
+        """Handle chat input and return bot response.
+
+        Text no real-time callback displays (auto-stash messages, a chat error and
+        its recovery notice) is also left in self._chat_notices for the frontend.
+        """
+        self._chat_notices = []
         if not user_input:
             return ""
 
@@ -332,6 +341,7 @@ class BotSession:
             result_parts = []
             if stash_messages:
                 result_parts.extend(stash_messages)
+                self._chat_notices.extend(stash_messages)
             if responses and responses[0]:
                 result_parts.append(responses[0])
 
@@ -343,14 +353,16 @@ class BotSession:
             # Try backup restoration on error
             if self.context.config.auto_restore_on_error and self.context.has_backup():
                 restore_result = self.context.restore_backup()
-                return f"{error_msg}\n{restore_result}"
+                result = f"{error_msg}\n{restore_result}"
             elif self.context.conversation_backup:
                 # Fallback to old conversation backup system
                 bot.tool_handler.clear()
                 bot.conversation = self.context.conversation_backup
-                return f"{error_msg}\nRestored conversation from backup"
-
-            return error_msg
+                result = f"{error_msg}\nRestored conversation from backup"
+            else:
+                result = error_msg
+            self._chat_notices.append(result)
+            return result
 
     def _handle_load_prompt(self, bot: Bot, context: CLIContext, args: List[str]) -> str:
         """Handle /p command to load prompts."""

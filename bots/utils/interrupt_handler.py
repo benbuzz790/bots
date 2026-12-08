@@ -54,11 +54,13 @@ class InterruptibleOperation:
 
             Raises:
                 Exception: Any exception raised by the wrapped function is caught and
-                    stored in self._exception rather than being propagated.
+                    stored in self._exception rather than being propagated. So is a
+                    KeyboardInterrupt (e.g. a tool's Ctrl+C), which the waiting thread
+                    re-raises instead of returning None.
             """
             try:
                 self._result = func(*args, **kwargs)
-            except Exception as e:
+            except (Exception, KeyboardInterrupt) as e:
                 self._exception = e
 
         self._thread = threading.Thread(target=target, daemon=True)
@@ -76,7 +78,7 @@ class InterruptibleOperation:
                 raise KeyboardInterrupt("Operation interrupted by user")
 
         # Check if an exception occurred in the thread
-        if self._exception:
+        if self._exception is not None:
             raise self._exception
 
         return self._result

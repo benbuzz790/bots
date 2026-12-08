@@ -1812,24 +1812,49 @@ class SystemHandler:
                 restore_terminal(old_settings)
                 return "Autonomous execution interrupted by user"
 
-            # Create dynamic continue prompt using policy with configurable prompts
-            continue_prompt = fp.dynamic_prompts.policy(
-                rules=[
-                    # High token count with cooldown expired -> request context reduction
-                    (
-                        lambda b, i: (
-                            context.last_message_metrics
-                            and _context_tokens(context.last_message_metrics)
-                            > context.config.remove_context_threshold  # noqa: E501
-                            and context.context_reduction_cooldown <= 0
-                        ),
-                        context.config.auto_mode_reduce_context_prompt,
-                    ),
-                ],
-                default=context.config.auto_mode_neutral_prompt,
-            )
+            def capture_metrics():
+                """Store the metrics of the response that just finished on the context."""
+                try:
+                    from bots.observability import metrics
 
-            # Use prompt_while with the dynamic continue prompt
+                    context.last_message_metrics = metrics.get_and_clear_last_metrics()
+                except Exception:
+                    pass
+
+            def continue_prompt(b: Bot, iteration: int) -> str:
+                """Choose, display and return the prompt for the next /auto turn.
+
+                Runs right before each continuation is sent, so it sees the metrics of the
+                response just received. prompt_while calls no callback after the first
+                response, so capture that one here. The cooldown starts only when a trim
+                prompt is actually sent.
+                """
+                if iteration == 1:
+                    capture_metrics()
+                wants_trim = (
+                    bool(context.last_message_metrics)
+                    and _context_tokens(context.last_message_metrics) > context.config.remove_context_threshold
+                    and context.context_reduction_cooldown <= 0
+                )
+                if wants_trim:
+                    prompt = context.config.auto_mode_reduce_context_prompt
+                    context.context_reduction_cooldown = 3
+                else:
+                    prompt = context.config.auto_mode_neutral_prompt
+                    if context.context_reduction_cooldown > 0:
+                        context.context_reduction_cooldown -= 1
+                if check_for_interrupt():
+                    raise KeyboardInterrupt()
+                pretty(
+                    prompt,
+                    "You",
+                    context.config.width,
+                    context.config.indent,
+                    COLOR_USER,
+                    newline_after_name=False,
+                )
+                return prompt
+
             def stop_on_no_tools(bot: Bot) -> bool:
                 """Determines whether the bot should stop based on the absence of tool requests.
 
@@ -1841,62 +1866,12 @@ class SystemHandler:
                 """
                 return not bot.tool_handler.requests
 
-            # Track iteration count to know when we're past the first prompt
-            iteration_count = [0]
-
             def auto_callback(responses, nodes):
-                # Update cooldown after each iteration
-                """Updates cooldown settings based on input token metrics from the last message.
-
-                Checks if the input tokens from the last message exceed the configured threshold
-                for context removal and adjusts cooldown accordingly.
-
-                Args:
-                    responses: Response data from previous operations.
-                    nodes: Node objects being processed.
-                """
-                if context.last_message_metrics:
-                    last_input_tokens = _context_tokens(context.last_message_metrics)
-                    if (
-                        last_input_tokens > context.config.remove_context_threshold
-                        and context.context_reduction_cooldown <= 0  # noqa: E501
-                    ):
-                        context.context_reduction_cooldown = 3
-                    elif context.context_reduction_cooldown > 0:
-                        context.context_reduction_cooldown -= 1
-
-                # Capture metrics after each response
-                try:
-                    from bots.observability import metrics
-
-                    context.last_message_metrics = metrics.get_and_clear_last_metrics()
-                except Exception:
-                    pass
-
-                # Check for interrupt
+                """Capture each response's metrics (used by the metrics display and by
+                continue_prompt) and stop on a pending interrupt."""
+                capture_metrics()
                 if check_for_interrupt():
                     raise KeyboardInterrupt()
-
-                # After each iteration, if we're continuing, display next user prompt
-                iteration_count[0] += 1
-                if not stop_on_no_tools(bot):
-                    # NOTE: Metrics are displayed by verbose_callback, not here
-                    # This prevents duplicate display and ensures correct timing (after bot response)
-
-                    # Get the next prompt text
-                    next_prompt = (
-                        continue_prompt(bot, iteration_count[0]) if callable(continue_prompt) else continue_prompt
-                    )  # noqa: E501
-
-                    # Display the user prompt
-                    pretty(
-                        next_prompt,
-                        "You",
-                        context.config.width,
-                        context.config.indent,
-                        COLOR_USER,
-                        newline_after_name=False,
-                    )
 
             # Get the standard callback for display
             display_callback = context.callbacks.get_standard_callback()
