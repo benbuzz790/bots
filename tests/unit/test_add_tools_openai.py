@@ -29,7 +29,9 @@ def create_test_module(name: str, content: str) -> ModuleType:
 @pytest.mark.api
 class TestAddToolsOpenAI(unittest.TestCase):
     def setUp(self):
-        self.bot = ChatGPT_Bot(model_engine="gpt-4", max_tokens=1000, temperature=0, name="TestBotOpenAI", autosave=False)
+        self.bot = ChatGPT_Bot(
+            model_engine="gpt-4o-mini", max_tokens=1000, temperature=0, name="TestBotOpenAI", autosave=False
+        )
         # Create temp directory for all test files
         self.test_dir = tempfile.mkdtemp()
         self.test_file1_content = (

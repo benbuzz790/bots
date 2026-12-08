@@ -13,6 +13,9 @@ from bots.dev.update_model_registry import update_model_registry
 from bots.dev.validate_models_hook import check_model_registry
 from bots.foundation import model_registry
 
+# anthropic SDK 2.x made ModelInfo.lifecycle required; older SDKs don't have the field.
+_LIFECYCLE = {"lifecycle": "active"} if "lifecycle" in ModelInfo.model_fields else {}
+
 
 @pytest.fixture
 def model_api(monkeypatch):
@@ -39,6 +42,7 @@ def model_api(monkeypatch):
             display_name=model_id.title(),
             max_input_tokens=200000,
             max_tokens=64000,
+            **_LIFECYCLE,
         )
         page = SyncPage[ModelInfo](data=[model], has_more=has_more, last_id=model_id)
         page._set_private_attributes(
@@ -93,7 +97,7 @@ def test_validation_skips_without_key(monkeypatch, capsys):
 @pytest.mark.parametrize("limits", [{}, {"max_input_tokens": None, "max_tokens": None}])
 def test_update_handles_missing_limits(model_api, capsys, limits):
     model_api.models.list.return_value = [
-        ModelInfo(id="first", type="model", created_at="2026-01-01T00:00:00Z", display_name="First", **limits)
+        ModelInfo(id="first", type="model", created_at="2026-01-01T00:00:00Z", display_name="First", **_LIFECYCLE, **limits)
     ]
     assert update_model_registry() == 0
     output = capsys.readouterr().out

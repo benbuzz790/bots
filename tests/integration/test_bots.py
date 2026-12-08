@@ -143,7 +143,7 @@ class TestGPTBot(unittest.TestCase):
         """
         self.bot = ChatGPT_Bot(
             api_key=None,
-            model_engine=Engines.GPT4,
+            model_engine=Engines.GPT4O_MINI,
             max_tokens=100,
             temperature=0.7,
             name="TestGPTBot",

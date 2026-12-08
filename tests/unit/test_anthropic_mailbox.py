@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import anthropic
 import pytest
 
+import bots.foundation.anthropic_bots as anthropic_bots
 from bots.foundation.anthropic_bots import AnthropicBot, AnthropicMailbox
 from bots.foundation.base import Engines
 
@@ -24,6 +25,8 @@ from bots.foundation.base import Engines
     ],
 )
 def test_temperature_is_sent_only_when_supported(monkeypatch, engine, supports_temperature, temperature):
+    # Pin an SDK that still takes temperature, so this tests the per-model gate.
+    monkeypatch.setattr(anthropic_bots, "_SDK_ACCEPTS_TEMPERATURE", True)
     client = Mock()
     client.messages.create.return_value = SimpleNamespace(content=[], role="assistant")
     monkeypatch.setattr(anthropic, "Anthropic", Mock(return_value=client))
@@ -37,6 +40,19 @@ def test_temperature_is_sent_only_when_supported(monkeypatch, engine, supports_t
         assert kwargs["temperature"] == temperature
     else:
         assert "temperature" not in kwargs
+
+
+def test_temperature_is_not_sent_when_sdk_rejects_it(monkeypatch):
+    """anthropic SDK 2.x (API version 2026-10-21) has no temperature parameter."""
+    monkeypatch.setattr(anthropic_bots, "_SDK_ACCEPTS_TEMPERATURE", False)
+    client = Mock()
+    client.messages.create.return_value = SimpleNamespace(content=[], role="assistant")
+    monkeypatch.setattr(anthropic, "Anthropic", Mock(return_value=client))
+    bot = AnthropicBot(api_key="test-key", model_engine=Engines.CLAUDE46_SONNET, temperature=0.3, autosave=False)
+    bot.conversation = bot.conversation._add_reply(role="user", content="Hello")
+
+    bot.mailbox.send_message(bot)
+    assert "temperature" not in client.messages.create.call_args.kwargs
 
 
 @pytest.mark.parametrize(

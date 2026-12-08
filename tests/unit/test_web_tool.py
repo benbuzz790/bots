@@ -57,7 +57,13 @@ class TestWebSearchFunction(unittest.TestCase):
 
         # Check the call arguments
         # Model verification removed - model is a tunable parameter
-        self.assertEqual(call_args[1]["temperature"], 0.3)
+        # temperature is sent only if the installed SDK still accepts it (SDK 2.x does not)
+        from bots.foundation.anthropic_bots import _sdk_accepts_temperature
+
+        if _sdk_accepts_temperature():
+            self.assertEqual(call_args[1]["temperature"], 0.3)
+        else:
+            self.assertNotIn("temperature", call_args[1])
 
         # Check tools parameter
         tools = call_args[1]["tools"]

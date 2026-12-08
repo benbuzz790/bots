@@ -72,6 +72,26 @@ except ImportError:
 # Set up logging
 import logging
 
+
+def _sdk_accepts_temperature() -> bool:
+    """Whether the installed anthropic SDK still takes ``temperature``.
+
+    SDK 2.x sends API version 2026-10-21, which rejects temperature/top_p/top_k
+    on every model, and its ``Messages.create`` no longer has the parameter.
+    """
+    global _SDK_ACCEPTS_TEMPERATURE
+    if _SDK_ACCEPTS_TEMPERATURE is None:
+        try:
+            from anthropic.resources.messages import Messages
+
+            _SDK_ACCEPTS_TEMPERATURE = "temperature" in inspect.signature(Messages.create).parameters
+        except (ImportError, AttributeError, TypeError, ValueError):
+            _SDK_ACCEPTS_TEMPERATURE = True
+    return _SDK_ACCEPTS_TEMPERATURE
+
+
+_SDK_ACCEPTS_TEMPERATURE: Optional[bool] = None
+
 logger = logging.getLogger(__name__)
 
 
@@ -391,7 +411,7 @@ class AnthropicMailbox(Mailbox):
                 "messages": cc.manage_cache_controls(conversation._build_messages()),
             }
 
-            if bot.model_engine.supports_temperature:
+            if bot.model_engine.supports_temperature and _sdk_accepts_temperature():
                 create_dict["temperature"] = bot.temperature
 
             if bot.system_message:

@@ -2037,7 +2037,15 @@ class ToolHandler(ABC):
         for k, v in namespace_dict.items():
             if k.startswith("__"):
                 continue
-            if isinstance(v, (int, float, str, bool, list, dict)):
+            if isinstance(v, (int, float, str, bool)):
+                serialized[k] = v
+            elif isinstance(v, (list, dict)):
+                # Containers can hold objects JSON can't write (e.g. a module-level
+                # pytestmark list); keep only JSON-safe ones so save() doesn't fail.
+                try:
+                    json.dumps(v)
+                except (TypeError, ValueError):
+                    continue
                 serialized[k] = v
             elif isinstance(v, types.ModuleType):
                 serialized[k] = {

@@ -546,7 +546,7 @@ class ChatGPT_Bot(Bot):
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model_engine: Engines = Engines.GPT4,
+        model_engine: Engines = Engines.GPT41,
         max_tokens: int = 4096,
         temperature: float = 0.3,
         name: str = "bot",

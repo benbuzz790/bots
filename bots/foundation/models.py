@@ -178,6 +178,8 @@ class Model(str, Enum):
     CLAUDE48_OPUS = _spec("claude-opus-4-8", "anthropic", 3, 128_000, 5.00, 25.00, supports_temperature=False)
     CLAUDE5_SONNET = _spec("claude-sonnet-5", "anthropic", 2, 128_000, 2.00, 10.00, supports_temperature=False)
     CLAUDE5_OPUS = _spec("claude-opus-5", "anthropic", 3, 128_000, 5.00, 25.00, supports_temperature=False)
+    # Haiku 5.5: $0.10/$0.50 for prompts up to 100K tokens ($0.50/$2.50 beyond).
+    CLAUDE55_HAIKU = _spec("claude-haiku-5-5", "anthropic", 1, 128_000, 0.10, 0.50, supports_temperature=False)
     CLAUDE55_SONNET = _spec("claude-sonnet-5-5", "anthropic", 2, 128_000, 2.00, 10.00, supports_temperature=False)
     CLAUDE55_OPUS = _spec("claude-opus-5-5", "anthropic", 3, 128_000, 4.00, 20.00, supports_temperature=False)
     CLAUDE35_HAIKU_LATEST = _spec(
