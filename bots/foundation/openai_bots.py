@@ -493,7 +493,14 @@ class OpenAIMailbox(Mailbox):
             bot.tool_handler.extract_requests(response)
             bot.conversation = bot.conversation._add_reply(role="assistant", content=message.content or "~")
             bot.conversation._add_tool_calls(calls=bot.tool_handler.requests)
-            bot.conversation._add_tool_results(results=bot.tool_handler.exec_requests())
+            try:
+                results = bot.tool_handler.exec_requests()
+            except KeyboardInterrupt:
+                # exec_requests filled in results (finished tools plus cancellations); store them
+                # so every tool call keeps a result, then let Ctrl+C through.
+                bot.conversation._add_tool_results(results=bot.tool_handler.results)
+                raise
+            bot.conversation._add_tool_results(results=results)
             bot.tool_handler.clear()
             response = bot.mailbox.send_message(bot)
             message = response.choices[0].message

@@ -12,7 +12,7 @@ from bots.foundation.base import Engines
 def test_cli_auto_backup_preserves_mailbox():
     """Test that auto-backup creates a copy with a working mailbox."""
     context = CLIContext()
-    bot = AnthropicBot(model_engine=Engines.CLAUDE45_SONNET)
+    bot = AnthropicBot(model_engine=Engines.CLAUDE46_SONNET)
     context.bot_instance = bot
 
     # Verify original bot has mailbox
@@ -35,7 +35,7 @@ def test_cli_auto_backup_preserves_mailbox():
 def test_cli_auto_backup_preserves_callbacks():
     """Test that auto-backup preserves callbacks."""
     context = CLIContext()
-    bot = AnthropicBot(model_engine=Engines.CLAUDE45_SONNET)
+    bot = AnthropicBot(model_engine=Engines.CLAUDE46_SONNET)
 
     # Set up callbacks
     mock_callback = MagicMock()
@@ -55,7 +55,7 @@ def test_cli_message_flow_with_auto_backup():
     context = CLIContext()
     context.config.auto_backup = True
 
-    bot = AnthropicBot(model_engine=Engines.CLAUDE45_SONNET)
+    bot = AnthropicBot(model_engine=Engines.CLAUDE46_SONNET)
     context.bot_instance = bot
 
     # Simulate what happens when user sends a message
@@ -69,7 +69,7 @@ def test_cli_message_flow_with_auto_backup():
 
 def test_bot_multiplication_preserves_mailbox():
     """Test that bot * 1 (used by auto-backup) preserves mailbox."""
-    bot = AnthropicBot(model_engine=Engines.CLAUDE45_SONNET)
+    bot = AnthropicBot(model_engine=Engines.CLAUDE46_SONNET)
 
     # Verify original has mailbox
     assert bot.mailbox is not None
@@ -92,7 +92,7 @@ def test_cli_output_display_with_callbacks():
     from io import StringIO
 
     context = CLIContext()
-    bot = AnthropicBot(model_engine=Engines.CLAUDE45_SONNET)
+    bot = AnthropicBot(model_engine=Engines.CLAUDE46_SONNET)
 
     # Create a callback that captures output
     output_buffer = StringIO()
@@ -128,7 +128,7 @@ def test_deepcopy_with_tool_management_tools():
     """Test deepcopy with actual tool management tools loaded."""
     from bots.tools.tool_management_tools import load_tools, view_tools
 
-    bot = AnthropicBot(model_engine=Engines.CLAUDE45_SONNET)
+    bot = AnthropicBot(model_engine=Engines.CLAUDE46_SONNET)
     bot.add_tools(view_tools, load_tools)
 
     # Verify bot has tools

@@ -15,6 +15,7 @@ import base64
 import json
 import os
 import time
+import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from google import genai
@@ -84,7 +85,11 @@ def _tool_result_record(request: Dict[str, Any], output: Dict[str, Any]) -> Dict
         function_response["id"] = request["id"]
     return {
         "role": "tool",
-        "tool_call_id": request.get("id", "unknown"),
+        # Gemini often sends calls without IDs. Fall back to the local ID that
+        # generate_request_schema gives each such call, so two calls with the same
+        # name and output still get distinct records: ConversationNode merges
+        # results with identical content, which would drop one functionResponse.
+        "tool_call_id": request.get("id") or request.get("local_id") or "unknown",
         "content": json.dumps(output, default=str),
         "functionResponse": function_response,
     }
@@ -227,6 +232,10 @@ class GeminiToolHandler(ToolHandler):
                         }
                         if getattr(part.function_call, "id", None):
                             call["id"] = part.function_call.id
+                        else:
+                            # Only for our bookkeeping (see _tool_result_record); never sent
+                            # to Gemini, since _function_call_part only copies a real "id".
+                            call["local_id"] = f"local_{uuid.uuid4().hex}"
                         signature = getattr(part, "thought_signature", None)
                         if signature:
                             call["thought_signature"] = base64.b64encode(signature).decode("ascii")
@@ -416,7 +425,12 @@ class GeminiMailbox(Mailbox):
                 return (text or "~", "assistant", {})
             bot.conversation = bot.conversation._add_reply(role="assistant", content=text or "~")
             bot.conversation._add_tool_calls(requests)
-            results = handler.exec_requests()
+            try:
+                results = handler.exec_requests()
+            except KeyboardInterrupt:
+                # Keep finished and cancelled results on the node, then let Ctrl+C through.
+                bot.conversation._add_tool_results(handler.results)
+                raise
             bot.conversation._add_tool_results(results)
             handler.clear()
             response = self.send_message(bot)

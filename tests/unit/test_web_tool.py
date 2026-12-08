@@ -12,6 +12,55 @@ from unittest.mock import Mock, patch
 from bots.tools.web_tool import web_search
 
 
+class TestTemperatureGate(unittest.TestCase):
+    """The SDK detector and web_search's use of it, each checked against fixed expectations."""
+
+    def setUp(self):
+        import bots.foundation.anthropic_bots as anthropic_bots
+
+        self.ab = anthropic_bots
+        self._saved = anthropic_bots._SDK_ACCEPTS_TEMPERATURE
+
+    def tearDown(self):
+        self.ab._SDK_ACCEPTS_TEMPERATURE = self._saved
+
+    def _detect_with(self, create):
+        from anthropic.resources.messages import Messages
+
+        self.ab._SDK_ACCEPTS_TEMPERATURE = None
+        with patch.object(Messages, "create", create):
+            return self.ab._sdk_accepts_temperature()
+
+    def test_detector_true_when_create_takes_temperature(self):
+        def create(self, *, model, messages, max_tokens, temperature=None):
+            pass
+
+        self.assertTrue(self._detect_with(create))
+
+    def test_detector_false_when_create_lacks_temperature(self):
+        def create(self, *, model, messages, max_tokens):
+            pass
+
+        self.assertFalse(self._detect_with(create))
+
+    def _search_kwargs(self, accepts):
+        self.ab._SDK_ACCEPTS_TEMPERATURE = accepts
+        with (
+            patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}),
+            patch("bots.tools.web_tool.anthropic.Anthropic") as mock_cls,
+        ):
+            client = mock_cls.return_value
+            client.messages.create.return_value = Mock(content=[Mock(text="x")])
+            web_search("test query")
+            return client.messages.create.call_args[1]
+
+    def test_web_search_sends_temperature_when_sdk_accepts_it(self):
+        self.assertEqual(self._search_kwargs(True)["temperature"], 0.3)
+
+    def test_web_search_omits_temperature_when_sdk_rejects_it(self):
+        self.assertNotIn("temperature", self._search_kwargs(False))
+
+
 class TestWebSearchFunction(unittest.TestCase):
     """Test the web_search function."""
 
@@ -57,13 +106,7 @@ class TestWebSearchFunction(unittest.TestCase):
 
         # Check the call arguments
         # Model verification removed - model is a tunable parameter
-        # temperature is sent only if the installed SDK still accepts it (SDK 2.x does not)
-        from bots.foundation.anthropic_bots import _sdk_accepts_temperature
-
-        if _sdk_accepts_temperature():
-            self.assertEqual(call_args[1]["temperature"], 0.3)
-        else:
-            self.assertNotIn("temperature", call_args[1])
+        # The temperature gate is pinned in TestTemperatureGate below; here it only must not crash.
 
         # Check tools parameter
         tools = call_args[1]["tools"]

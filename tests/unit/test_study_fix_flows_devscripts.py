@@ -9,7 +9,11 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import anthropic
-import httpx
+
+try:  # anthropic SDK 2.x builds on httpx2; 1.x on httpx. Use whichever the SDK brought.
+    import httpx2 as httpx
+except ImportError:
+    import httpx
 
 import bots.dev
 from bots.dev.validate_models_hook import check_model_registry

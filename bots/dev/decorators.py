@@ -595,12 +595,19 @@ def _convert_string_to_type(value, type_hint):
     if type_hint == inspect.Parameter.empty:
         return value
 
-    # Optional[X] / Union[X, None] / X | None: convert to X, and map "None"/"null" to None
+    # Optional[X] / Union[X, None] / X | None: convert to X, and map "None"/"null" to None.
+    # When str is one of the allowed types, "None" is a valid string (e.g. a heading
+    # named "None"), so keep it; only non-string optionals treat it as null.
     origin = typing.get_origin(type_hint)
     if origin is typing.Union or (getattr(types, "UnionType", None) is not None and origin is types.UnionType):
         all_args = typing.get_args(type_hint)
         non_none = [a for a in all_args if a is not type(None)]
-        if len(non_none) < len(all_args) and isinstance(value, str) and value.strip().lower() in ("none", "null"):
+        if (
+            len(non_none) < len(all_args)
+            and str not in non_none
+            and isinstance(value, str)
+            and value.strip().lower() in ("none", "null")
+        ):
             return None
         if len(non_none) == 1:
             return _convert_string_to_type(value, non_none[0])

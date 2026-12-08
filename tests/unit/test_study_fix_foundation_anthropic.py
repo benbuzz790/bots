@@ -9,7 +9,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import anthropic
-import httpx
+
+try:  # anthropic SDK 2.x builds on httpx2; 1.x on httpx. Use whichever the SDK brought.
+    import httpx2 as httpx
+except ImportError:
+    import httpx
 import pytest
 
 from bots.foundation import anthropic_bots

@@ -105,7 +105,7 @@ def test_web_search_still_accepts_dict_sources(monkeypatch):
     )
     monkeypatch.setattr(web_tool.anthropic, "Anthropic", _FakeClient)
     out = web_tool.web_search("What is the dict answer?")
-    assert "https://d.example" in out
+    assert "https://d.example" in out.split()
     assert "(1 day)" in out
 
 

@@ -50,6 +50,17 @@ except Exception:
     pass  # If this fails, traces will still show but it's not critical
 
 
+def _context_tokens(metrics) -> int:
+    """Context size of the last request: uncached input plus cached input.
+
+    Anthropic reports cache reads and writes apart from input_tokens, so input_tokens
+    alone understates the context once prompt caching kicks in.
+    """
+    if not metrics:
+        return 0
+    return (metrics.get("input_tokens", 0) or 0) + (metrics.get("cached_tokens", 0) or 0)
+
+
 class EscapeException(Exception):
     """Exception raised when user presses ESC to cancel input."""
 
@@ -823,7 +834,7 @@ class CLIContext:
                 "timestamp": time.time(),
                 "reason": reason,
                 "conversation_depth": self._get_conversation_depth(),
-                "token_count": (self.last_message_metrics.get("input_tokens", 0) if self.last_message_metrics else 0),
+                "token_count": _context_tokens(self.last_message_metrics),
             }
 
             self.bot_backup = backup_bot
@@ -1808,7 +1819,7 @@ class SystemHandler:
                     (
                         lambda b, i: (
                             context.last_message_metrics
-                            and context.last_message_metrics.get("input_tokens", 0)
+                            and _context_tokens(context.last_message_metrics)
                             > context.config.remove_context_threshold  # noqa: E501
                             and context.context_reduction_cooldown <= 0
                         ),
@@ -1845,7 +1856,7 @@ class SystemHandler:
                     nodes: Node objects being processed.
                 """
                 if context.last_message_metrics:
-                    last_input_tokens = context.last_message_metrics.get("input_tokens", 0)
+                    last_input_tokens = _context_tokens(context.last_message_metrics)
                     if (
                         last_input_tokens > context.config.remove_context_threshold
                         and context.context_reduction_cooldown <= 0  # noqa: E501
@@ -3222,14 +3233,12 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description="Interactive CLI for AI bots with conversation management and dynamic parameter collection.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=textwrap.dedent(
-            """
+        epilog=textwrap.dedent("""
              Examples:
              python -m bots.dev.cli_combined                    # Start with new bot
              python -m bots.dev.cli_combined mybot.bot          # Load bot from file
              python -m bots.dev.cli_combined saved_conversation # Load bot (auto-adds .bot extension)
-             """.strip()
-        ),
+             """.strip()),
     )
     parser.add_argument("filename", nargs="?", help="Bot file to load (.bot extension will be added if not present)")
     parser.add_argument(

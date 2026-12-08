@@ -170,7 +170,9 @@ class Model(str, Enum):
     CLAUDE4_OPUS = _spec("claude-opus-4-20250514", "anthropic", 3, 64_000, 15.00, 75.00, deprecated=True, retired=True)
     CLAUDE41_OPUS = _spec("claude-opus-4-1-20250805", "anthropic", 3, 64_000, 15.00, 75.00, retired=True)
     CLAUDE45_HAIKU = _spec("claude-haiku-4-5-20251001", "anthropic", 1, 64_000, 1.00, 5.00)
-    CLAUDE45_SONNET = _spec("claude-sonnet-4-5-20250929", "anthropic", 2, 64_000, 3.00, 15.00)
+    CLAUDE45_SONNET = _spec(
+        "claude-sonnet-4-5-20250929", "anthropic", 2, 64_000, 3.00, 15.00, retired=True, retirement_date="2026-11-30"
+    )
     CLAUDE45_OPUS = _spec("claude-opus-4-5-20251101", "anthropic", 3, 64_000, 5.00, 25.00)
     CLAUDE46_SONNET = _spec("claude-sonnet-4-6", "anthropic", 2, 128_000, 3.00, 15.00)
     CLAUDE46_OPUS = _spec("claude-opus-4-6", "anthropic", 3, 128_000, 5.00, 25.00)

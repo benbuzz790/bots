@@ -9,7 +9,7 @@ def main():
     word = input("Pick a thing: ")
 
     guesser_bot = AnthropicBot(
-        model_engine=Engines.CLAUDE45_SONNET,
+        model_engine=Engines.CLAUDE46_SONNET,
         max_tokens=500,
         temperature=1.0,
         autosave=False,

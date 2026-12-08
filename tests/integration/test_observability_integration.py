@@ -225,7 +225,7 @@ class TestObservabilityIntegration(unittest.TestCase):
                 callback_log.append(("tool_complete", tool_name))
 
         # Create bot with custom callbacks
-        bot = AnthropicBot(api_key="test-key", model_engine=Engines.CLAUDE45_SONNET, autosave=False, callbacks=TestCallbacks())
+        bot = AnthropicBot(api_key="test-key", model_engine=Engines.CLAUDE46_SONNET, autosave=False, callbacks=TestCallbacks())
 
         # Mock the mailbox
         mock_mailbox = MagicMock()
