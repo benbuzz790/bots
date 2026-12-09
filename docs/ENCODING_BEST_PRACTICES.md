@@ -1,14 +1,23 @@
-# Encoding Best Practices for GitHub Docs App
+# Encoding Best Practices
 
 ## Overview
 
-This document outlines best practices for handling unicode and encoding in the GitHub Docs App to prevent mojibake and encoding issues.
+This document gives the rules for Unicode and text encoding in this repository. They prevent mojibake and byte-order-mark (BOM) problems, which are common on Windows.
 
 ## Background
 
 **Mojibake** (文字化け) occurs when text is encoded in one character encoding but decoded using a different encoding. For example:
 - ✅ (checkmark emoji) displayed as `Γ£à` when UTF-8 is decoded as CP437
 - This commonly happens with PowerShell on Windows, which defaults to CP437 encoding
+
+A **byte-order mark** (BOM, `U+FEFF`) is an invisible character that Windows PowerShell 5.1 writes at the start of UTF-8 files. Python then reads it as part of the first line.
+
+## What the Repository Already Does
+
+- `bots/utils/unicode_utils.py`: `clean_unicode_string` removes invalid code points and leading BOMs. It keeps all whitespace, so indentation and the final newline do not change.
+- The editing tools (`python_edit`, `markdown_edit`, `patch_edit`) remove a leading BOM when they read and write files. One exception: `patch_edit` writes a file back in the encoding it was read in, and for a UTF-16 file that encoding writes a BOM. `view` only reads; it does not change the file.
+- `execute_powershell` sets `[Console]::OutputEncoding` and `$OutputEncoding` to UTF-8 when the session starts, and removes UTF-8 BOMs from files in the current directory after a command. It does not look in subdirectories and does not remove UTF-16 BOMs, so a file created in a new subdirectory can keep its BOM.
+- Pre-commit hooks: `repair-mojibake` (`python -m bots.dev.repair_mojibake_hook`) and `remove-boms` (`python -m bots.dev.remove_boms`). CI also runs `remove_boms` before the linters.
 
 ## Core Principles
 
@@ -123,60 +132,32 @@ file_path = Path("测试文件.txt")
 file_path.write_text(content, encoding='utf-8')
 ```
 
-### 3. Environment Variables
-
-**Problem:** Environment variables may contain unicode that gets mangled.
-
-**Solution:**
-```python
-import os
-
-# Read with proper encoding
-value = os.environ.get('VAR_NAME', '')
-# On Windows, may need to decode from system encoding
-if sys.platform == 'win32':
-    value = value.encode('latin-1').decode('utf-8', errors='replace')
-```
-
-### 4. Database Storage
-
-**Problem:** Database may not store unicode correctly.
-
-**Solution:**
-```python
-# Ensure database connection uses UTF-8
-# For SQLite
-conn = sqlite3.connect('db.sqlite3')
-conn.execute('PRAGMA encoding = "UTF-8"')
-
-# For PostgreSQL (usually UTF-8 by default)
-# Verify with: SHOW SERVER_ENCODING;
-```
-
 ## Testing Strategy
 
 ### Test Categories
 
-1. **PowerShell Subprocess Tests** (`test_subprocess_encoding.py`)
+1. **PowerShell Subprocess Tests** (`tests/test_subprocess_encoding.py`)
    - Verify UTF-8 encoding prefix works
    - Test that omitting UTF-8 causes mojibake
    - Test error handling with unicode
 
-2. **File I/O Tests** (`test_file_io_unicode.py`)
+2. **File I/O Tests** (`tests/test_file_io_unicode.py`)
    - Read/write files with unicode content
    - Unicode filenames
    - Different encodings (utf-8, utf-16, latin-1)
    - Malformed unicode handling
 
-3. **Git Operations Tests** (`test_git_unicode.py`)
+3. **Git Operations Tests** (`tests/test_git_unicode.py`)
    - Commit messages with emoji
    - Git log parsing with unicode
    - File content with unicode
 
-4. **Console Output Tests** (`test_console_encoding.py`)
+4. **Console Output Tests** (`tests/test_console_encoding.py`)
    - Logging with unicode
    - Progress indicators with emoji
    - Error messages with unicode
+
+Tests for specific past bugs are in `tests/integration/` (`test_bom_encoding_issue162.py`, `test_mojibake_detection_issue162.py`, `test_unicode_mojibake_issue162.py`, `test_bot_unicode_workflow_issue162.py`, `test_issue_186_mojibake_fix.py`) and `tests/e2e/test_issue_158_clean_unicode_string.py`.
 
 ### Running Tests
 
@@ -188,7 +169,7 @@ pytest tests/test_*encoding*.py tests/test_*unicode*.py -v
 pytest tests/test_subprocess_encoding.py -v
 
 # Run with coverage
-pytest tests/test_*encoding*.py --cov=src --cov-report=html
+pytest tests/test_*encoding*.py --cov=bots --cov-report=html
 ```
 
 ## Unicode Test Characters
@@ -240,42 +221,9 @@ text = get_output_from_somewhere()
 assert_no_mojibake(text, [UNICODE_TEST_STRINGS['emoji_checkmark']])
 ```
 
-## CI/CD Integration
+## CI
 
-### GitHub Actions
-
-```yaml
-name: Encoding Tests
-
-on: [push, pull_request]
-
-jobs:
-  test-encoding:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ['3.9', '3.10', '3.11', '3.12']
-
-    steps:
-    - uses: actions/checkout@v3
-    - name: Set up Python
-      uses: actions/setup-python@v4
-      with:
-        python-version: ${{ matrix.python-version }}
-
-    - name: Install dependencies
-      run: |
-        pip install -r requirements.txt
-        pip install pytest
-
-    - name: Run encoding tests
-      run: |
-        pytest tests/test_subprocess_encoding.py -v
-        pytest tests/test_file_io_unicode.py -v
-        pytest tests/test_git_unicode.py -v
-        pytest tests/test_console_encoding.py -v
-```
+There is no separate encoding job. The encoding tests run with the rest of the test suite in `.github/workflows/pr-checks.yml` and `main.yml`, on Python 3.12. Both workflows skip their pytest steps when neither `OPENAI_API_KEY` nor `ANTHROPIC_API_KEY` is set. In that case the encoding tests do not run in CI; run them locally.
 
 ## References
 

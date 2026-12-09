@@ -8,6 +8,18 @@ All notable changes to this project will be documented in this file.
 - Refactored `meta_tools`: simpler `message_bot`, and `initialize_file_bot` takes a model choice (#267).
 - Rewrote the README and the primers as narrative prose (#269).
 - Added `bots/foundation/models.py` as the single source of truth for models, with "latest" aliases resolved from the Anthropic models API; `model_registry` is now a view built from it, plus the `update_model_registry` script and the `validate_models_hook` pre-commit hook (#270).
+- Fixed the major bugs found in a study of the repository, and added `docs/ARCHITECTURE_REVIEW_2026-12.md` (#271):
+  - **Packaging:** `.gitignore` rules hid `__init__.py`, `__main__.py` and logging modules, so a fresh clone lacked `bots.observability`, `bots.testing` and `python -m bots.dev`. These files are now tracked.
+  - **Providers:** OpenAI keeps tool calls after the first round. Gemini runs each tool once and builds its client on first use. Anthropic retries only transient errors and sends `temperature` only if the model and the installed SDK accept it (version 2 of the `anthropic` SDK does not). The default `ChatGPT_Bot` model is `gpt-4.1`. The minimum `openai` version is 1.45.0.
+  - **Save and load:** a save records the current conversation node and a load continues from it. Module globals that are not JSON are saved with dill. `save()` raises `ValueError` if a tool reads a list or dict global that cannot be saved. Imported functions no longer get the context of the tool module that imports them.
+  - **Interrupts:** when `respond` runs in the main thread, Ctrl+C during a tool call records a result for every tool call, so the conversation stays valid. After `/load` or a restore from backup, the CLI runs `respond` in a worker thread: there, Ctrl+C returns to the prompt but does not stop a tool that is already running.
+  - **Tools:** fixes to `branch_self`, `subagent`, `patch_edit`, `markdown_edit`, `python_edit` and the terminal tools. File tools remove only the BOM, not whitespace.
+  - **Functional prompts:** `five_iterations`, `recombine` and `tree_of_thought` work. Parallel prompts use unique temporary files.
+  - **CLI:** a trailing `/word` runs only if it is a registered command. `/load` and startup continue from the saved node. `/auto` uses the latest token count.
+  - **Models and cost:** Claude Sonnet 4.5 is marked retired. Added Claude Haiku 5.5 with its higher price above 100K prompt tokens. Cache reads are priced at a discount. GPT-4.1 prices corrected.
+  - **Decorators:** `log_errors` logs only failures, and has a `log_arguments` option.
+  - **Development:** black 26.12.0 and isort 9.0.2 are pinned in pre-commit, CI and `requirements-dev.txt`. The install test ignores optional imports.
+- Rewrote the README for clarity and brought the rest of the documentation in line with the code.
 
 ## [3.0.0] - 2025-10-03
 

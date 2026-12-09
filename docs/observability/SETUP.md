@@ -17,48 +17,75 @@ Complete guide for setting up OpenTelemetry observability in the bots framework.
 
 ## Quick Start
 
-The bots framework includes built-in OpenTelemetry support for tracing, logging, and metrics.
+The framework records OpenTelemetry traces and metrics for every bot. `opentelemetry-api` and `opentelemetry-sdk` are installed with the package.
 
-**Enable observability with default settings:**
+By default, tracing and metrics are **on**, and both exporters are **`none`**. Spans and metrics are created in the process, but nothing is printed or sent until you choose an exporter:
+
+```bash
+export BOTS_OTEL_EXPORTER=console          # traces: console, otlp or none
+export BOTS_OTEL_METRICS_EXPORTER=otlp     # metrics: console, otlp or none
+```
+
+The `otlp` exporters need one more package, which the core installation does not include. Without it, the framework falls back to the console exporter:
+
+```bash
+pip install opentelemetry-exporter-otlp-proto-grpc
+```
 
 ```python
 from bots import AnthropicBot
 
-# Tracing and metrics enabled by default
 bot = AnthropicBot()
 response = bot.respond("Hello!")
 ```
 
+**Set the variables before Python starts.** Tracing and metrics initialize once, when `bots` is first imported. A variable that you set later in the same process is not read. To add an exporter from code, see [Custom exporters](#custom-exporters).
+
 **Disable observability:**
 
 ```bash
-export BOTS_OTEL_TRACING_ENABLED=false
+export OTEL_SDK_DISABLED=true   # no tracing and no OpenTelemetry metrics
 ```
+
+`OTEL_SDK_DISABLED=true` turns off metrics too, even with `BOTS_OTEL_METRICS_ENABLED=true`: the OpenTelemetry SDK then gives the framework a no-op meter, so no metrics are exported.
+
+To reduce tracing for one bot, pass `enable_tracing=False` to its constructor. This removes the bot's own spans (`bot.respond` and the API call spans). It does not remove the tool spans: the tool handler creates `tools.execute_all` and the per-tool spans with the global tracer, so an enabled exporter still sends them. To be sure that a bot sends no spans, disable tracing for the process.
+
+### What is recorded
+
+**Spans:**
+
+| Span | Created by | Main attributes |
+|------|-----------|-----------------|
+| `bot.respond` | every `bot.respond()` call | `bot.name`, `bot.model`, `prompt.length`, `prompt.role` |
+| `bot._cvsn_respond` | each request/response round | `tool.request_count`, `tool.result_count` |
+| `mailbox.send_message` | each API call (Anthropic and OpenAI bots) | `provider`, `model`, `input_tokens`, `output_tokens`, cache token counts (Anthropic) |
+| `tools.execute_all` | each batch of tool calls | `tool.count` |
+| `tool.<name>` | each tool call | `tool.name`, `tool.status`, `tool.result_length`, `tool.error_type` |
+
+`GeminiBot` records metrics for its API calls but creates no `mailbox.send_message` span.
+
+**Metrics:** see the list in [DASHBOARDS.md](DASHBOARDS.md#available-metrics).
+
+### The CLI
+
+`python -m bots.dev` turns console span export off when it starts, even if `BOTS_OTEL_EXPORTER=console` is set. Span output is too verbose for an interactive session. The CLI shows token counts and cost itself; `/verbose` and `/quiet` control that display. OTLP export is not affected.
 
 ---
 
 ## Console Exporter (Development)
 
-The console exporter prints traces and metrics to stdout - perfect for development and debugging.
+The console exporter prints each finished span to stdout as JSON. It needs no infrastructure.
 
 ### Setup
 
-**1. Install dependencies:**
+**1. Configure environment:**
 
 ```bash
-pip install opentelemetry-api opentelemetry-sdk
+export BOTS_OTEL_EXPORTER=console
 ```
 
-**2. Configure environment:**
-
-```bash
-export BOTS_OTEL_TRACING_ENABLED=true
-export BOTS_OTEL_EXPORTER_TYPE=console
-export BOTS_OTEL_METRICS_ENABLED=true
-export BOTS_OTEL_METRICS_EXPORTER=console
-```
-
-**3. Run your bot:**
+**2. Run your bot:**
 
 ```python
 from bots import AnthropicBot
@@ -67,7 +94,7 @@ bot = AnthropicBot()
 response = bot.respond("What is 2+2?")
 ```
 
-**Expected output:**
+**Expected output (one block per span, shortened):**
 
 ```json
 {
@@ -77,30 +104,43 @@ response = bot.respond("What is 2+2?")
         "span_id": "0x5678..."
     },
     "attributes": {
-        "bot.model": "claude-3-5-sonnet-latest",
-        "bot.provider": "anthropic"
+        "bot.name": "Claude",
+        "bot.model": "claude-sonnet-4-6",
+        "prompt.length": 12,
+        "prompt.role": "user"
     }
 }
 ```
+
+### Console metrics
+
+`BOTS_OTEL_METRICS_EXPORTER=console` uses a short one-line summary (tokens, cost, API time), written once per minute. It prints only after you turn it on:
+
+```python
+from bots.observability import metrics
+
+metrics.set_metrics_verbose(True)
+```
+
+To read the numbers directly in code, use `metrics.get_total_tokens()` and `metrics.get_total_cost()`. See [COST_TRACKING.md](COST_TRACKING.md#tracking-costs).
 
 ### Advantages
 
 - ✅ Zero infrastructure required
 - ✅ Immediate feedback
-- ✅ Easy debugging
 - ✅ No network dependencies
 
 ### Disadvantages
 
 - ❌ No persistence
 - ❌ No visualization
-- ❌ Clutters logs in production
+- ❌ Very verbose: one JSON block per span
 
 ---
 
 ## OTLP Exporter (Production)
 
-The OpenTelemetry Protocol (OTLP) exporter is the production-standard way to send telemetry data.
+The OpenTelemetry Protocol (OTLP) exporter sends telemetry to a collector or to any backend that accepts OTLP over gRPC.
 
 ### Setup
 
@@ -110,15 +150,17 @@ The OpenTelemetry Protocol (OTLP) exporter is the production-standard way to sen
 pip install opentelemetry-exporter-otlp-proto-grpc
 ```
 
+If this package is missing, the framework falls back to the console exporter for traces, and to the console summary for metrics.
+
 **2. Configure environment:**
 
 ```bash
-export BOTS_OTEL_TRACING_ENABLED=true
-export BOTS_OTEL_EXPORTER_TYPE=otlp
-export BOTS_OTEL_ENDPOINT=http://localhost:4317
-export BOTS_OTEL_METRICS_ENABLED=true
+export BOTS_OTEL_EXPORTER=otlp
 export BOTS_OTEL_METRICS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
 ```
+
+Traces are sent in batches. Metrics are sent once per minute.
 
 **3. Run an OTLP collector:**
 
@@ -139,8 +181,8 @@ processors:
     timeout: 10s
 
 exporters:
-  logging:
-    loglevel: debug
+  debug:
+    verbosity: detailed
   otlp/jaeger:
     endpoint: jaeger:4317
     tls:
@@ -151,11 +193,11 @@ service:
     traces:
       receivers: [otlp]
       processors: [batch]
-      exporters: [logging, otlp/jaeger]
+      exporters: [debug, otlp/jaeger]
     metrics:
       receivers: [otlp]
       processors: [batch]
-      exporters: [logging]
+      exporters: [debug]
 ```
 
 **4. Start the collector:**
@@ -207,28 +249,15 @@ docker-compose up -d
 **3. Configure your bot:**
 
 ```bash
-export BOTS_OTEL_TRACING_ENABLED=true
-export BOTS_OTEL_EXPORTER_TYPE=otlp
-export BOTS_OTEL_ENDPOINT=http://localhost:4317
+export BOTS_OTEL_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
 ```
 
 **4. Run your bot and view traces:**
 
-Open <http://localhost:16686> in your browser.
+Open <http://localhost:16686> in your browser. The service name is `bots` unless you set `OTEL_SERVICE_NAME`.
 
-### Using Jaeger Exporter Directly
-
-Alternatively, use the Jaeger exporter without OTLP:
-
-```bash
-pip install opentelemetry-exporter-jaeger
-```
-
-```bash
-export BOTS_OTEL_TRACING_ENABLED=true
-export BOTS_OTEL_EXPORTER_TYPE=jaeger
-export BOTS_OTEL_JAEGER_ENDPOINT=http://localhost:14250
-```
+Jaeger accepts OTLP directly, so this is the only supported route. `BOTS_OTEL_EXPORTER=jaeger` is not implemented: with that value, no spans are exported.
 
 ### Jaeger UI Features
 
@@ -315,15 +344,19 @@ processors:
 exporters:
   prometheus:
     endpoint: "0.0.0.0:8889"
-  logging:
-    loglevel: info
+    # Keep the metric names as the framework defines them. Without this, the collector
+    # appends unit suffixes (_seconds, _total) and the queries in these guides do not match.
+    # Collector v0.154.0 and later ignore the older `add_metric_suffixes: false` setting.
+    translation_strategy: UnderscoreEscapingWithoutSuffixes
+  debug:
+    verbosity: basic
 
 service:
   pipelines:
     metrics:
       receivers: [otlp]
       processors: [batch]
-      exporters: [prometheus, logging]
+      exporters: [prometheus, debug]
 ```
 
 **4. Start the stack:**
@@ -335,11 +368,11 @@ docker-compose up -d
 **5. Configure your bot:**
 
 ```bash
-export BOTS_OTEL_TRACING_ENABLED=true
-export BOTS_OTEL_METRICS_ENABLED=true
-export BOTS_OTEL_EXPORTER_TYPE=otlp
-export BOTS_OTEL_ENDPOINT=http://localhost:4317
+export BOTS_OTEL_METRICS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
 ```
+
+The framework has no direct Prometheus exporter. Metrics go to the collector by OTLP, and Prometheus scrapes the collector.
 
 **6. Access dashboards:**
 
@@ -362,7 +395,7 @@ Create a new dashboard with these panels:
 **API Call Duration:**
 
 ```promql
-histogram_quantile(0.95, 
+histogram_quantile(0.95,
   rate(bot_api_call_duration_bucket[5m])
 )
 ```
@@ -384,6 +417,8 @@ rate(bot_errors_total[5m])
 ```promql
 rate(bot_tokens_used[5m])
 ```
+
+Prometheus replaces the dots in metric names with underscores (`bot.tokens_used` becomes `bot_tokens_used`). `bot_response_time` and `bot_message_building_duration` have no data unless your own code records them; see [DASHBOARDS.md](DASHBOARDS.md#available-metrics).
 
 ### Alerting Rules
 
@@ -429,7 +464,7 @@ groups:
 
       - alert: UnexpectedCostSpike
         expr: |
-          rate(bot_cost_total_usd[5m]) > 
+          rate(bot_cost_total_usd[5m]) >
           (avg_over_time(rate(bot_cost_total_usd[5m])[1h:5m]) * 3)
         for: 5m
         labels:
@@ -474,21 +509,21 @@ groups:
 
       - alert: APIErrorsByProvider
         expr: |
-          sum by (provider) (rate(bot_errors_total{error_type="api_error"}[5m])) > 0.1
+          sum by (provider) (rate(bot_errors_total[5m])) > 0.1
         for: 5m
         labels:
           severity: warning
           category: errors
         annotations:
-          summary: "High API error rate for {{ $labels.provider }}"
-          description: "{{ $labels.provider }} API errors: {{ $value | humanize }}/sec"
+          summary: "High error rate for {{ $labels.provider }}"
+          description: "{{ $labels.provider }} errors: {{ $value | humanize }}/sec"
 
   - name: bot_performance_alerts
     interval: 30s
     rules:
       - alert: SlowAPIResponses
         expr: |
-          histogram_quantile(0.95, 
+          histogram_quantile(0.95,
             rate(bot_api_call_duration_bucket[5m])
           ) > 30
         for: 5m
@@ -501,7 +536,7 @@ groups:
 
       - alert: VerySlowAPIResponses
         expr: |
-          histogram_quantile(0.95, 
+          histogram_quantile(0.95,
             rate(bot_api_call_duration_bucket[5m])
           ) > 60
         for: 2m
@@ -551,7 +586,7 @@ groups:
       - alert: LowSuccessRate
         expr: |
           (
-            rate(bot_api_calls_total[5m]) - 
+            rate(bot_api_calls_total[5m]) -
             rate(bot_errors_total[5m])
           ) / rate(bot_api_calls_total[5m]) < 0.95
         for: 5m
@@ -769,23 +804,23 @@ curl http://localhost:9090/api/v1/alerts
 ```yaml
 - alert: ExpensiveModelOveruse
   expr: |
-    sum by (model) (rate(bot_cost_usd{model=~".*opus.*|.*gpt-4.*"}[5m])) > 0.05
+    sum by (model) (rate(bot_cost_total_usd{model=~".*opus.*|gpt-4.*"}[5m])) * 60 > 0.05
   for: 5m
   annotations:
     summary: "Expensive model {{ $labels.model }} is being overused"
     description: "Cost rate: ${{ $value | humanize }}/min"
 ```
 
-**Alert on cost per conversation:**
+**Alert on cost per API call:**
 
 ```yaml
-- alert: HighCostPerConversation
+- alert: HighCostPerCall
   expr: |
-    rate(bot_cost_total_usd[5m]) / rate(bot_conversations_total[5m]) > 0.50
+    sum(rate(bot_cost_total_usd[5m])) / sum(rate(bot_api_calls_total{status="success"}[5m])) > 0.50
   for: 5m
   annotations:
-    summary: "Cost per conversation is high"
-    description: "Average cost: ${{ $value | humanize }} per conversation"
+    summary: "Cost per API call is high"
+    description: "Average cost: ${{ $value | humanize }} per call"
 ```
 
 **Alert on unexpected provider costs:**
@@ -793,8 +828,8 @@ curl http://localhost:9090/api/v1/alerts
 ```yaml
 - alert: UnexpectedProviderCosts
   expr: |
-    sum by (provider) (rate(bot_cost_usd[5m])) > 
-    (avg_over_time(sum by (provider) (rate(bot_cost_usd[5m]))[1h:5m]) * 2)
+    sum by (provider) (rate(bot_cost_total_usd[5m])) >
+    (avg_over_time(sum by (provider) (rate(bot_cost_total_usd[5m]))[1h:5m]) * 2)
   for: 5m
   annotations:
     summary: "{{ $labels.provider }} costs are 2x normal"
@@ -854,132 +889,89 @@ receivers:
 
 ## Cloud Provider Integration
 
-### Datadog
-
-**1. Install Datadog exporter:**
-
-```bash
-pip install opentelemetry-exporter-datadog
-```
-
-**2. Configure environment:**
-
-```bash
-export BOTS_OTEL_TRACING_ENABLED=true
-export DD_API_KEY=your_api_key
-export DD_SITE=datadoghq.com
-```
-
-**3. Custom setup (if needed):**
-
-```python
-from opentelemetry.exporter.datadog import DatadogExporter
-from bots.observability.tracing import setup_tracing
-
-exporter = DatadogExporter(
-    agent_url="http://localhost:8126",
-    service="bots-framework"
-)
-setup_tracing(exporter=exporter)
-```
-
-**4. View in Datadog:**
-
-- APM → Traces
-- Metrics → Explorer
-- Dashboards → Create custom dashboard
+Most hosted backends accept OTLP. Use the OTLP exporter and set the endpoint and headers that the provider gives you. The OTLP exporter package reads the standard `OTEL_EXPORTER_OTLP_*` variables itself.
 
 ### New Relic
 
-**1. Install New Relic exporter:**
-
 ```bash
-pip install opentelemetry-exporter-otlp
-```
+pip install opentelemetry-exporter-otlp-proto-grpc
 
-**2. Configure environment:**
-
-```bash
-export BOTS_OTEL_TRACING_ENABLED=true
-export BOTS_OTEL_EXPORTER_TYPE=otlp
-export BOTS_OTEL_ENDPOINT=https://otlp.nr-data.net:4317
+export BOTS_OTEL_EXPORTER=otlp
+export BOTS_OTEL_METRICS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.nr-data.net:4317
 export OTEL_EXPORTER_OTLP_HEADERS="api-key=YOUR_LICENSE_KEY"
 ```
 
-**3. View in New Relic:**
+### Datadog, AWS X-Ray, Google Cloud
 
-- Distributed Tracing
-- Metrics Explorer
-- Custom Dashboards
-
-### AWS X-Ray
-
-**1. Install AWS X-Ray exporter:**
+Run the provider's agent or an OpenTelemetry Collector that accepts OTLP (the Datadog Agent, the AWS Distro for OpenTelemetry Collector, or a collector with the Google Cloud exporter), then point the bot at it:
 
 ```bash
-pip install opentelemetry-sdk-extension-aws
-pip install opentelemetry-propagator-aws-xray
+export BOTS_OTEL_EXPORTER=otlp
+export BOTS_OTEL_METRICS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
 ```
 
-**2. Configure:**
+The agent or collector adds the provider's credentials and converts the trace format. The framework does not set a custom ID generator, so send X-Ray traces through the collector, not through an in-process X-Ray exporter.
+
+### Custom exporters
+
+To use any other OpenTelemetry span exporter in the same process, add it to the tracer provider after you import `bots`:
 
 ```python
-from opentelemetry.sdk.extension.aws.trace import AwsXRayIdGenerator
-from bots.observability.tracing import setup_tracing
+from opentelemetry import trace
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-setup_tracing(id_generator=AwsXRayIdGenerator())
+import bots  # initializes tracing
+
+from my_backend import MySpanExporter  # any opentelemetry SpanExporter
+
+trace.get_tracer_provider().add_span_processor(BatchSpanProcessor(MySpanExporter()))
 ```
 
-**3. Set environment:**
+This works only while tracing is enabled (`OTEL_SDK_DISABLED` is not `true`).
 
-```bash
-export AWS_REGION=us-east-1
-export BOTS_OTEL_TRACING_ENABLED=true
+Do not rely on `setup_tracing(exporter=...)` or `configure_exporter(...)` for this. Tracing is already initialized when `bots` is imported, so `setup_tracing` does nothing. `configure_exporter` installs a new provider, but the bots keep the tracers that they got from the first one.
+
+For metrics, pass your own reader before any bot is used:
+
+```python
+from bots.observability import metrics
+
+metrics.reset_metrics()
+metrics.setup_metrics(reader=my_metric_reader)  # any opentelemetry MetricReader
 ```
 
-### Google Cloud Trace
-
-**1. Install Google Cloud exporter:**
-
-```bash
-pip install opentelemetry-exporter-gcp-trace
-```
-
-**2. Configure:**
-
-```bash
-export GOOGLE_APPLICATION_CREDENTIALS=/path/to/credentials.json
-export BOTS_OTEL_TRACING_ENABLED=true
-```
+This has a cost for the rest of your application. Importing `bots` has already created a meter provider and registered it as the global one. `reset_metrics()` shuts that provider down, and OpenTelemetry lets the global provider be set only once, so the new provider cannot replace it globally. The bot metrics reach your reader, but other instrumentation in the same process that uses the global meter provider can stop exporting. Use this recipe in a process where the bots are the only source of metrics. Otherwise, set `BOTS_OTEL_METRICS_EXPORTER=otlp` before Python starts and send everything through a collector.
 
 ---
 
 ## Environment Variables Reference
 
-### Core Settings
+Set these before Python starts.
+
+### Read by the framework
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `BOTS_OTEL_TRACING_ENABLED` | `true` | Enable/disable tracing |
-| `BOTS_OTEL_METRICS_ENABLED` | follows tracing | Enable/disable metrics |
-| `BOTS_OTEL_SERVICE_NAME` | `bots-framework` | Service name in traces |
+| `OTEL_SDK_DISABLED` | `false` | `true` disables tracing and OpenTelemetry metrics. `BOTS_OTEL_METRICS_ENABLED=true` does not override it. |
+| `BOTS_OTEL_EXPORTER` | `none` | Trace exporter: `console`, `otlp` or `none` |
+| `BOTS_OTEL_METRICS_ENABLED` | follows tracing | `false` turns metrics off while tracing stays on. `true` has no effect when `OTEL_SDK_DISABLED=true`. |
+| `BOTS_OTEL_METRICS_EXPORTER` | `none` | Metrics exporter: `console`, `otlp` or `none` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | exporter default (`http://localhost:4317`) | OTLP endpoint for traces and metrics |
+| `OTEL_SERVICE_NAME` | `bots` | Service name on traces and metrics |
 
-### Exporter Configuration
+The values `jaeger` (traces) and `prometheus` (metrics) are accepted but not implemented; they export nothing. `OTEL_EXPORTER_JAEGER_ENDPOINT` is read but not used.
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `BOTS_OTEL_EXPORTER_TYPE` | `console` | Exporter type: console, otlp, jaeger |
-| `BOTS_OTEL_ENDPOINT` | `http://localhost:4317` | OTLP endpoint |
-| `BOTS_OTEL_JAEGER_ENDPOINT` | `http://localhost:14250` | Jaeger endpoint |
-| `BOTS_OTEL_METRICS_EXPORTER` | follows tracing | Metrics exporter type |
-
-### Advanced Settings
+### Read by the OpenTelemetry SDK and exporters
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OTEL_EXPORTER_OTLP_HEADERS` | - | Custom headers for OTLP |
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | `10` | Timeout in seconds |
-| `OTEL_TRACES_SAMPLER` | `always_on` | Sampling strategy |
+| `OTEL_TRACES_SAMPLER` | `parentbased_always_on` | Sampling strategy |
+| `OTEL_TRACES_SAMPLER_ARG` | - | Argument for the sampler, such as a ratio |
+| `OTEL_BSP_*` | - | Batch span processor settings (OTLP traces) |
 
 ---
 
@@ -987,25 +979,33 @@ export BOTS_OTEL_TRACING_ENABLED=true
 
 ### No traces appearing
 
-**Check if tracing is enabled:**
+**Check that tracing is enabled:**
 
 ```python
 from bots.observability.tracing import is_tracing_enabled
 print(f"Tracing enabled: {is_tracing_enabled()}")
 ```
 
-**Verify environment variables:**
+**Check the exporter setting.** The default is `none`.
 
 ```bash
-env | grep BOTS_OTEL
+env | grep OTEL
 ```
+
+**Check when the variables were set.** They must be in the environment before `bots` is imported. `os.environ[...] = ...` after the import has no effect.
+
+**In the CLI,** console span export is always off. Use OTLP there.
 
 **Check exporter connectivity:**
 
 ```bash
-# Test OTLP endpoint
-curl -v http://localhost:4317
+docker ps | grep otel
+echo $OTEL_EXPORTER_OTLP_ENDPOINT
 ```
+
+### Spans are printed to the console although the exporter is `otlp`
+
+`opentelemetry-exporter-otlp-proto-grpc` is not installed, so the framework fell back to the console exporter. Install the package.
 
 ### Metrics not recording
 
@@ -1016,93 +1016,43 @@ from bots.observability.metrics import is_metrics_enabled
 print(f"Metrics enabled: {is_metrics_enabled()}")
 ```
 
-**Check if OpenTelemetry is installed:**
+**Check the metrics exporter.** `BOTS_OTEL_METRICS_EXPORTER` defaults to `none`. With `otlp`, metrics are sent once per minute, so a short script can exit before the first export.
+
+**Check the installed packages:**
 
 ```bash
 pip list | grep opentelemetry
 ```
 
-**Expected packages:**
+Expected: `opentelemetry-api`, `opentelemetry-sdk`, and `opentelemetry-exporter-otlp-proto-grpc` for OTLP.
 
-- opentelemetry-api
-- opentelemetry-sdk
-- opentelemetry-exporter-otlp-proto-grpc (for OTLP)
+### Metric names do not match the queries
+
+The collector's Prometheus exporter appends unit suffixes by default (`bot_api_call_duration_seconds_bucket`). Set `translation_strategy: UnderscoreEscapingWithoutSuffixes` in the collector config, as shown above. Collector v0.154.0 and later ignore the older `add_metric_suffixes: false` setting; if your config still uses it, that is the cause. On a collector too old to know `translation_strategy`, use `add_metric_suffixes: false`.
 
 ### High overhead
 
-**Reduce sampling rate:**
+**Reduce the sampling rate:**
 
 ```bash
 export OTEL_TRACES_SAMPLER=traceidratio
 export OTEL_TRACES_SAMPLER_ARG=0.1  # Sample 10%
 ```
 
-**Use batch processing:**
+**Tune batch processing (OTLP traces):**
 
 ```bash
 export OTEL_BSP_MAX_QUEUE_SIZE=2048
 export OTEL_BSP_SCHEDULE_DELAY=5000
 ```
 
-### Connection refused errors
-
-**Check if collector is running:**
+**Disable observability:**
 
 ```bash
-docker ps | grep otel
+export OTEL_SDK_DISABLED=true
 ```
 
-**Verify endpoint configuration:**
-
-```bash
-echo $BOTS_OTEL_ENDPOINT
-```
-
-**Test with console exporter:**
-
-```bash
-export BOTS_OTEL_EXPORTER_TYPE=console
-```
-
-### Missing dependencies
-
-**Install all observability dependencies:**
-
-```bash
-pip install opentelemetry-api \
-            opentelemetry-sdk \
-            opentelemetry-exporter-otlp-proto-grpc \
-            opentelemetry-exporter-jaeger
-```
-
-### Performance issues
-
-**Disable observability temporarily:**
-
-```bash
-export BOTS_OTEL_TRACING_ENABLED=false
-```
-
-**Profile overhead:**
-
-```python
-import time
-from bots import AnthropicBot
-
-# Without observability
-start = time.time()
-bot = AnthropicBot(enable_tracing=False)
-response = bot.respond("test")
-no_otel_time = time.time() - start
-
-# With observability
-start = time.time()
-bot = AnthropicBot(enable_tracing=True)
-response = bot.respond("test")
-with_otel_time = time.time() - start
-
-print(f"Overhead: {(with_otel_time - no_otel_time) * 1000:.2f}ms")
-```
+For one bot, `AnthropicBot(enable_tracing=False)` reduces tracing: the bot creates no response or API spans. It still creates tool spans (`tools.execute_all` and one span per tool), because the tool handler uses the global tracer.
 
 ---
 
@@ -1110,20 +1060,18 @@ print(f"Overhead: {(with_otel_time - no_otel_time) * 1000:.2f}ms")
 
 ### Development
 
-- ✅ Use console exporter for quick debugging
-- ✅ Enable verbose logging
+- ✅ Use the console exporter for quick debugging of a script
 - ✅ Test with small workloads first
 
 ### Staging
 
-- ✅ Use OTLP with local collector
+- ✅ Use OTLP with a local collector
 - ✅ Set up Jaeger for trace visualization
 - ✅ Configure sampling (50-100%)
 
 ### Production
 
-- ✅ Use OTLP with managed collector
-- ✅ Send to cloud provider (Datadog, New Relic, etc.)
+- ✅ Use OTLP with a managed collector
 - ✅ Configure appropriate sampling (1-10%)
 - ✅ Set up alerting on key metrics
 - ✅ Monitor costs with dashboards
@@ -1132,10 +1080,10 @@ print(f"Overhead: {(with_otel_time - no_otel_time) * 1000:.2f}ms")
 
 ## Next Steps
 
-- [Cost Tracking Guide](COST_TRACKING.md) - Learn how to track and optimize costs
-- [Callbacks Guide](CALLBACKS.md) - Implement custom progress indicators
-- [Metrics Reference](METRICS.md) - Complete metrics documentation
+- [Cost Tracking Guide](COST_TRACKING.md) - Track and reduce costs
+- [Callbacks Guide](CALLBACKS.md) - Progress indicators and custom hooks
+- [Dashboard Guide](DASHBOARDS.md) - Metric list, queries and Grafana dashboards
 
 ---
 
-**Last Updated**: October 2025
+**Last Updated**: December 2026

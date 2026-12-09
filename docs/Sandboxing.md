@@ -5,11 +5,13 @@ This document outlines sandboxing considerations for the bots library, specifica
 The bots CLI provides two powerful execution tools:
 - **`execute_python`** - Executes arbitrary Python code in a subprocess
 - **`execute_powershell`** - Executes arbitrary PowerShell commands in a stateful session
-Both tools are currently **unrestricted** and can:
+Neither tool is sandboxed. Both can:
 - Access/modify any files on the system
 - Make network calls
 - Execute system commands
 - Access environment variables and credentials
+
+One safeguard exists. On Windows, the PowerShell session redefines `rm` and `del` to send files to the Recycle Bin (see [RECYCLE_BIN_IMPLEMENTATION.md](RECYCLE_BIN_IMPLEMENTATION.md)). This guards against accidents. It is not a security control: `Remove-Item` and other commands still delete permanently.
 ## Key Finding: Two Different Sandboxing Concerns
 ### 1. `execute_python` - Sandbox the User Code
 The `execute_python` function is **trusted code** that creates a wrapper and subprocess. What needs sandboxing is the **user-provided Python code** that gets executed within that subprocess.
@@ -61,12 +63,11 @@ This approach was considered but has significant drawbacks:
    - Consistent security policies across both tools
    - Audit logging for all executed commands
 ## Implementation Status
-**Not yet implemented** - This document serves as design notes for future sandboxing work.
+**Not implemented.** This document is a set of design notes for future work. Nothing in the recommended approach exists in the code.
 ## References
 - RestrictedPython: https://github.com/zopefoundation/RestrictedPython
 - edX codejail: https://github.com/openedx/codejail
 - Python AST module: https://docs.python.org/3/library/ast.html
 - PowerShell Constrained Language Mode: https://devblogs.microsoft.com/powershell/powershell-constrained-language-mode/
 ---
-*Document created: 2025*
-*Last updated: 2025*
+*Document created: 2025. Status checked against the code: December 2026.*

@@ -1,129 +1,102 @@
-# Specification: Contract-Based Tool Validation for toolify
+# Contract Checks for `@toolify`
+
 ## Overview
-Enhance the `toolify` decorator in `bots.dev.decorators` to support preconditions and postconditions, enabling tools to validate their operations before execution.
-## Motivation
-Some tools need to maintain system invariants. For example:
-- Python editing tools must maintain syntactic correctness
-- Vault management tools must preserve link integrity
-- File operations must respect filesystem constraints
-Currently, these checks are implemented ad-hoc within each tool. This specification provides a general mechanism for declarative contract checking.
-## Design
-### Contract Functions
-A contract is a callable with signature:
+
+`@toolify` (in `bots/dev/decorators.py`) can check a tool call before the tool runs. You give it lists of contract functions. If a contract fails, the tool does not run and the model gets the reason.
+
+Use contracts for rules a tool must not break. Examples: a Python edit must leave valid syntax, and a file operation must stay inside an allowed directory.
+
+## Signature
+
 ```python
-def contract(*args, **kwargs) -> tuple[bool, str]:
-    """
-    Args: Same parameters as the tool being validated
-    Returns: (is_valid, error_message)
-        - is_valid: True if contract passes, False otherwise
-        - error_message: Empty string if valid, explanation if invalid
-    """
+def toolify(description: str = None, preconditions: list = None, postconditions: list = None)
 ```
-**Contract Requirements:**
-- Must be pure functions (no side effects)
-- Can read system state but cannot modify it
-- Receive the same parameters as the tool they validate
-- Return (bool, str) tuple
-- **May raise exceptions** - toolify already has exception-to-string handling that will be reused
-### Enhanced toolify Signature
+
+- `description`: replaces the function's docstring.
+- `preconditions`: contracts to check before the tool runs.
+- `postconditions`: contracts that are also checked before the tool runs. The name describes intent only: use it for a contract that checks whether the *result* of the operation would be valid. Nothing is checked after the tool runs.
+
+`@toolify()` and `@toolify("description")` work as before. Without contracts there are no checks.
+
+## Contract Functions
+
+A contract takes the same arguments as the tool and returns `(is_valid, error_message)`:
+
 ```python
-def toolify(
-    description: Optional[str] = None,
-    preconditions: Optional[List[Callable]] = None,
-    postconditions: Optional[List[Callable]] = None
-) -> Callable:
-    """
-    Decorator that converts a function into a bot tool with contract validation.
-    Args:
-        description: Override the function's docstring
-        preconditions: List of contracts to check before execution
-        postconditions: List of contracts to check before execution
-            (despite the name, these run before execution to validate the operation)
-    Returns:
-        Decorated function with contract checking and error handling
-    """
-```
-### Execution Flow
-1. **Precondition Checking**
-   - Run each precondition with tool parameters
-   - If any fails (returns False or raises exception), skip execution and return error
-2. **Postcondition Checking**
-   - Run each postcondition with tool parameters
-   - If any fails (returns False or raises exception), skip execution and return error
-3. **Tool Execution**
-   - If all contracts pass, execute the actual tool
-4. **Error Handling**
-   - Collect all failed contract messages
-   - Use existing `_process_error` logic from `bots.utils.helpers`
-   - Return combined error message to the LLM
-   - Format: "Contract violations:\nPreconditions:\n  - [error1]\nPostconditions:\n  - [error2]"
-### Example Usage
-```python
-from bots.dev.decorators import toolify
 def title_not_empty(title: str, content: str) -> tuple[bool, str]:
     if not title.strip():
         return False, "Title cannot be empty"
     return True, ""
+```
+
+- A contract gets the arguments after `@toolify` has converted them to the hinted types. Conversion is not always possible. For a parameter hinted with several types, such as `int | float`, the string `"5"` stays a string. A contract that assumes a number then raises, and the tool does not run. Check the type in the contract, or hint the parameter with one type.
+- A contract can read state. It must not change state.
+- A contract can raise an exception. That also stops the tool.
+
+## What Happens on a Call
+
+1. Convert string arguments to the types in the tool's type hints.
+2. Run every precondition. If any return `False`, return the failure message and stop.
+3. Run every postcondition. If any return `False`, return the failure message and stop.
+4. Run the tool and convert its result to a string.
+
+Preconditions and postconditions are reported separately: if a precondition fails, the postconditions are not run.
+
+### Failure message
+
+All failed contracts of the same kind are listed together:
+
+```
+Contract validation failed:
+Preconditions:
+  - Title cannot be empty
+```
+
+```
+Contract validation failed:
+Postconditions:
+  - Invalid markdown: Missing closing bracket on line 5
+```
+
+If a contract raises, the checks stop at once and the result is the standard tool error: `Tool Failed: <message>` followed by a traceback (`_process_error` in `bots/utils/helpers.py`). Failures from other contracts are not included.
+
+A contract message that comes from a `False` return does not start with `Tool Failed:`, so `@log_errors` does not log it.
+
+## Example
+
+```python
+from bots.dev.decorators import toolify
+
+
+def title_not_empty(title: str, content: str) -> tuple[bool, str]:
+    if not title.strip():
+        return False, "Title cannot be empty"
+    return True, ""
+
+
 def content_is_valid_markdown(title: str, content: str) -> tuple[bool, str]:
     issues = check_markdown(content)
     if issues:
         return False, f"Invalid markdown: {issues}"
     return True, ""
+
+
 @toolify(
     description="Create a new note with the given title and content.",
     preconditions=[title_not_empty],
-    postconditions=[content_is_valid_markdown]
+    postconditions=[content_is_valid_markdown],
 )
 def create_note(title: str, content: str) -> str:
-    """Create a new note."""
-    # Implementation
     return f"Created note: {title}"
 ```
-### Backward Compatibility
-- Existing `@toolify()` and `@toolify("description")` usage continues to work
-- `preconditions` and `postconditions` default to None (no checking)
-- No changes to existing tool behavior
-## Implementation Notes
-### Location
-- Modify `bots/dev/decorators.py`
-- Add contract checking logic to existing `toolify` decorator
-- Reuse existing exception handling via `_process_error` from `bots.utils.helpers`
-### Error Message Format
-When contracts fail:
-```
-Contract validation failed:
-Preconditions:
-  - Title cannot be empty
-Postconditions:
-  - Invalid markdown: Missing closing bracket on line 5
-```
-### Exception Handling
-- Contracts can return `(False, "message")` OR raise exceptions
-- Both are handled uniformly via existing `_process_error` logic
-- This reuses the robust exception-to-string conversion already in toolify
-### Performance Considerations
-- Contracts run synchronously before tool execution
-- Keep contracts lightweight (read-only checks)
-- No caching or memoization needed initially
-## Testing Requirements
-1. **Unit tests** for contract checking logic
-2. **Integration tests** with sample tools
-3. **Edge cases**:
-   - Empty contract lists
-   - Contracts that raise exceptions
-   - Contracts that return (False, message)
-   - Multiple failing contracts
-   - Contracts with complex parameter signatures
-   - Backward compatibility with existing toolify usage
-## Future Enhancements (Out of Scope)
-- True invariants (contracts that check state after execution with rollback)
-- Contract composition/dependencies
-- Performance profiling for contracts
-- Contract violation metrics
-## Success Criteria
-- Existing toolify usage unaffected
-- New contract parameters work as specified
-- Clear error messages for contract failures
-- Exceptions in contracts handled gracefully
-- Documentation updated with examples
-- Tests pass
+
+## Not Implemented
+
+- Checks after the tool runs, with rollback.
+- Contracts that depend on other contracts.
+- Metrics for contract failures.
+
+## Related
+
+- [TOOLIFY_TRUNCATION.md](TOOLIFY_TRUNCATION.md): truncation of long tool output.
+- [tool_handling.md](tool_handling.md): how tools are registered, run and saved.
