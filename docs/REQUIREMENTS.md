@@ -15,7 +15,6 @@ Contains all **core dependencies** required for the bots framework to function. 
 - **Code manipulation**: libcst
 - **Serialization**: dill
 - **System utilities**: psutil
-- **Audio generation**: numpy (for piano tool)
 - **Observability**: opentelemetry-api, opentelemetry-sdk
 
 **Installation:**

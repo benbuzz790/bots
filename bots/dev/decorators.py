@@ -32,7 +32,7 @@ Example:
 Note:
     For experimental LLM-powered code generation decorators (@lazy, @lazy_fn, @lazy_class),
     see: https://github.com/benbuzz790/lazy-impl
-    Install with: pip install lazy-impl
+    Install with: pip install git+https://github.com/benbuzz790/lazy-impl.git
 """
 
 import ast
@@ -43,8 +43,10 @@ import logging
 import os
 import sys
 import traceback
+import types
+import typing
 from functools import wraps
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 
 class ToolExecutionError(Exception):
@@ -96,7 +98,7 @@ logger.addFilter(NoHTTPFilter())
 def lazy_fn(prompt=None, bot=None, context=None):
     """Deprecated: lazy_fn has been moved to the lazy-impl package.
 
-    Install with: pip install lazy-impl
+    Install with: pip install git+https://github.com/benbuzz790/lazy-impl.git
     Then use: from lazy_impl import lazy_fn
     See: https://github.com/benbuzz790/lazy-impl
     """
@@ -107,7 +109,7 @@ def lazy_fn(prompt=None, bot=None, context=None):
     except ImportError:
         raise ImportError(
             "lazy_fn has been moved to the lazy-impl package.\n"
-            "Install with: pip install lazy-impl\n"
+            "Install with: pip install git+https://github.com/benbuzz790/lazy-impl.git\n"
             "Then use: from lazy_impl import lazy_fn\n"
             "See: https://github.com/benbuzz790/lazy-impl"
         )
@@ -116,7 +118,7 @@ def lazy_fn(prompt=None, bot=None, context=None):
 def lazy_class(prompt=None, bot=None, context=None):
     """Deprecated: lazy_class has been moved to the lazy-impl package.
 
-    Install with: pip install lazy-impl
+    Install with: pip install git+https://github.com/benbuzz790/lazy-impl.git
     Then use: from lazy_impl import lazy_class
     See: https://github.com/benbuzz790/lazy-impl
     """
@@ -127,7 +129,7 @@ def lazy_class(prompt=None, bot=None, context=None):
     except ImportError:
         raise ImportError(
             "lazy_class has been moved to the lazy-impl package.\n"
-            "Install with: pip install lazy-impl\n"
+            "Install with: pip install git+https://github.com/benbuzz790/lazy-impl.git\n"
             "Then use: from lazy_impl import lazy_class\n"
             "See: https://github.com/benbuzz790/lazy-impl"
         )
@@ -283,7 +285,7 @@ def _get_py_interface(file_path: str) -> str:
 def lazy(prompt=None, bot=None, context=None):
     """Deprecated: lazy has been moved to the lazy-impl package.
 
-    Install with: pip install lazy-impl
+    Install with: pip install git+https://github.com/benbuzz790/lazy-impl.git
     Then use: from lazy_impl import lazy
     See: https://github.com/benbuzz790/lazy-impl
     """
@@ -294,7 +296,7 @@ def lazy(prompt=None, bot=None, context=None):
     except ImportError:
         raise ImportError(
             "lazy has been moved to the lazy-impl package.\n"
-            "Install with: pip install lazy-impl\n"
+            "Install with: pip install git+https://github.com/benbuzz790/lazy-impl.git\n"
             "Then use: from lazy_impl import lazy\n"
             "See: https://github.com/benbuzz790/lazy-impl"
         )
@@ -354,23 +356,30 @@ def debug_on_error(func: Callable) -> Callable:
         except Exception:
             type, value, tb = sys.exc_info()
             traceback.print_exception(type, value, tb)
-            print("\n--- Entering post-mortem debugging ---")
-            import pdb
+            # Without an interactive stdin pdb just hits EOF; skip it and re-raise.
+            if sys.stdin is not None and hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
+                print("\n--- Entering post-mortem debugging ---")
+                import pdb
 
-            pdb.post_mortem(tb)
+                pdb.post_mortem(tb)
+            raise
 
     return wrapper
 
 
-def log_errors(func: Callable) -> Callable:
-    """Decorator that logs errors to a file when a function raises an exception or returns a tool error.
+def log_errors(func: Optional[Callable] = None, *, log_arguments: bool = False) -> Callable:
+    """Decorator that logs a function's failures to 'error_log.txt'.
 
-    This decorator captures both exceptions and return values that start with "Tool Failed:"
-    (the standard error format from @toolify), logging them to 'error_log.txt' in the same
-    directory as this decorators module via _log_error_to_file(func.__name__, ...).
+    A failure is an exception, or a return value that starts with "Tool Failed:", the
+    explicit failure status @toolify returns. Other output is never treated as a
+    failure, even if it starts with "Error:" (a successful command can print that).
+
+    The call's arguments (e.g. a raw PowerShell command) are logged only when the
+    caller opts in with log_arguments=True.
 
     Parameters:
         func (Callable): The function to wrap with error logging capabilities
+        log_arguments (bool): Also record the call's arguments in the log
 
     Returns:
         Callable: A wrapped version of the function that logs errors
@@ -381,22 +390,25 @@ def log_errors(func: Callable) -> Callable:
             # Exceptions and "Tool Failed:" return values will be logged
             return "Tool Failed: Something went wrong"
     """
+    if func is None:
+        return functools.partial(log_errors, log_arguments=log_arguments)
 
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
+        logged_args = args if log_arguments else None
+        logged_kwargs = kwargs if log_arguments else None
         try:
             result = func(*args, **kwargs)
 
-            # Check if result is a string that starts with "Tool Failed:" (the specific format from handle_errors)
             if isinstance(result, str) and result.startswith("Tool Failed:"):
-                _log_error_to_file(func.__name__, f"Function returned error message: {result}", args, kwargs)
+                _log_error_to_file(func.__name__, f"Function returned error message: {result}", logged_args, logged_kwargs)
 
             return result
 
         except Exception as e:
             # Log the exception
             error_msg = f"Exception in {func.__name__}: {str(e)}\nTraceback:\n{traceback.format_exc()}"
-            _log_error_to_file(func.__name__, error_msg, args, kwargs)
+            _log_error_to_file(func.__name__, error_msg, logged_args, logged_kwargs)
             # Re-raise the exception
             raise
 
@@ -495,8 +507,12 @@ def toolify(description: str = None, preconditions: list = None, postconditions:
                 return _convert_tool_output(result)
 
             except KeyboardInterrupt as e:
-                # Convert KeyboardInterrupt to ToolExecutionError to prevent it from
-                # bubbling up to CLI and being treated as user Ctrl+C
+                # A bare KeyboardInterrupt is a real user Ctrl+C: let it propagate.
+                if not e.args:
+                    raise
+                # A KeyboardInterrupt with a message comes from the tool itself (e.g. a
+                # server hitting a port conflict). Convert it to ToolExecutionError so it
+                # is not treated as user Ctrl+C by the CLI.
                 from bots.utils.helpers import _process_error
 
                 tool_error = ToolExecutionError(f"Tool execution interrupted: {str(e)}")
@@ -585,8 +601,34 @@ def _convert_string_to_type(value, type_hint):
     if type_hint == inspect.Parameter.empty:
         return value
 
+    # Optional[X] / Union[X, None] / X | None: convert to X, and map "None"/"null" to None.
+    # When str is one of the allowed types, "None" is a valid string (e.g. a heading
+    # named "None"), so keep it; only non-string optionals treat it as null.
+    origin = typing.get_origin(type_hint)
+    if origin is typing.Union or (getattr(types, "UnionType", None) is not None and origin is types.UnionType):
+        all_args = typing.get_args(type_hint)
+        non_none = [a for a in all_args if a is not type(None)]
+        if (
+            len(non_none) < len(all_args)
+            and str not in non_none
+            and isinstance(value, str)
+            and value.strip().lower() in ("none", "null")
+        ):
+            return None
+        if len(non_none) == 1:
+            return _convert_string_to_type(value, non_none[0])
+        return value
+
+    # Parameterised generics (List[str], dict[str, int], ...): check against the origin type
+    if origin is not None:
+        type_hint = origin
+
     # If already the right type, return as-is
-    if isinstance(value, type_hint):
+    try:
+        if isinstance(value, type_hint):
+            return value
+    except TypeError:
+        # Hint cannot be used with isinstance (e.g. Any, TypeVar): leave the value alone
         return value
 
     # Convert string to target type
@@ -602,18 +644,18 @@ def _convert_string_to_type(value, type_hint):
             lower_val = value.lower()
             if lower_val in ("true", "1", "yes", "on"):
                 return True
-            elif lower_val in ("false", "0", "no", "off"):
+            elif lower_val in ("false", "0", "no", "off", "none", "null", ""):
                 return False
         return bool(value)
     elif type_hint == list:
-        # Parse string as Python list literal
+        # Parse string as Python list literal (or JSON)
         if isinstance(value, str):
-            return ast.literal_eval(value)
+            return _parse_literal(value)
         return list(value)
     elif type_hint == dict:
-        # Parse string as Python dict literal
+        # Parse string as Python dict literal (or JSON)
         if isinstance(value, str):
-            return ast.literal_eval(value)
+            return _parse_literal(value)
         return dict(value)
     else:
         # For other types, try direct conversion or return as string
@@ -621,6 +663,19 @@ def _convert_string_to_type(value, type_hint):
             return type_hint(value)
         except (ValueError, TypeError):
             return value
+
+
+def _parse_literal(value: str):
+    """Parse a Python literal, falling back to JSON (true/false/null) if that fails."""
+    try:
+        return ast.literal_eval(value)
+    except (ValueError, SyntaxError) as literal_error:
+        import json
+
+        try:
+            return json.loads(value)
+        except ValueError:
+            raise literal_error
 
 
 def _convert_tool_output(result):
@@ -677,6 +732,7 @@ def _log_error_to_file(function_name: str, error_message: str, args: tuple = Non
     # Create timestamp
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+    args_str = ""
     args_parts = []
     if args:
         args_parts.append(f"args={args}")
@@ -693,6 +749,6 @@ def _log_error_to_file(function_name: str, error_message: str, args: tuple = Non
         with open(log_file_path, "a", encoding="utf-8") as log_file:
             log_file.write(log_entry)
     except Exception as e:
-        # If we can't write to the log file, at least print to stderr
-        print(f"Failed to write to error log: {e}", file=sys.stderr)
-        print(f"Original error: {log_entry}", file=sys.stderr)
+        # If we can't write to the log file, say so on stderr, without the entry
+        # itself: it can hold the call's raw arguments and output.
+        print(f"Failed to write to error log for {function_name}: {e}", file=sys.stderr)

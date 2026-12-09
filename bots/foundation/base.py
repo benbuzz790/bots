@@ -1,5 +1,6 @@
 import ast
 import copy
+import functools
 import hashlib
 import importlib
 import inspect
@@ -12,12 +13,11 @@ import textwrap
 import types
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from enum import Enum
 from types import ModuleType
-from typing import Any, Callable, Dict, List, Optional, Tuple, Type
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple, Type
 
-from bots.utils.helpers import _py_ast_to_source, formatted_datetime
 from bots.foundation.models import Engines, Model, ModelResolutionError, allow_retired_models, resolve_model  # noqa: F401
+from bots.utils.helpers import _py_ast_to_source, formatted_datetime
 
 # Module-level logger
 logger = logging.getLogger(__name__)
@@ -339,6 +339,32 @@ class ConversationNode:
             current = current.parent
         return current
 
+    def _path_from_root(self) -> List[int]:
+        """Return the reply indices that lead from the root to this node.
+
+        Saved alongside the tree so load() can put the cursor back on this node,
+        even when it isn't the last-reply leaf (e.g. a subagent branch was grafted
+        below it).
+        """
+        path: List[int] = []
+        node = self
+        while node.parent is not None:
+            path.append(next(i for i, reply in enumerate(node.parent.replies) if reply is node))
+            node = node.parent
+        path.reverse()
+        return path
+
+    def _follow_path(self, path: Any) -> Optional["ConversationNode"]:
+        """Walk reply indices down from this node; None if the path doesn't fit the tree."""
+        if not isinstance(path, list):
+            return None
+        node = self
+        for index in path:
+            if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(node.replies):
+                return None
+            node = node.replies[index]
+        return node
+
     def _root_dict(self) -> Dict[str, Any]:
         """Convert the entire conversation tree to a dictionary.
 
@@ -546,6 +572,64 @@ class ModuleLoadError(ToolHandlerError):
     """
 
 
+def _globals_read_by_local_functions(namespace: Dict[str, Any]) -> FrozenSet[str]:
+    """Global names read by functions defined in this namespace (nested code included)."""
+    names = set()
+
+    def visit(code: types.CodeType) -> None:
+        names.update(code.co_names)
+        for const in code.co_consts:
+            if isinstance(const, types.CodeType):
+                visit(const)
+
+    for obj in list(namespace.values()):
+        try:
+            target = inspect.unwrap(obj) if callable(obj) else obj
+        except ValueError:  # wrapper cycle
+            target = obj
+        code = getattr(target, "__code__", None)
+        if isinstance(code, types.CodeType) and getattr(target, "__globals__", None) is namespace:
+            visit(code)
+    return frozenset(names)
+
+
+@functools.lru_cache(maxsize=64)
+def _locally_defined_names(source: str) -> FrozenSet[str]:
+    """Names bound by top-level def/class statements in source (decorated ones included).
+
+    Imports and re-exports are not definitions, so they are not in the set.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, TypeError):
+        return frozenset()
+    return frozenset(
+        node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    )
+
+
+def _defined_in(obj: Any, namespace: Dict[str, Any], name: Optional[str] = None, source: Optional[str] = None) -> bool:
+    """True if obj was created by code run in this module namespace, not imported into it.
+
+    Only such objects may be tagged with that module's __module_context__. Tagging an
+    imported object (e.g. bots.tools.code_tools.view pulled into a tool module) would
+    mutate the real, process-wide object, and a later add_tool() of it would trust the
+    stale tag and never record the module the save needs.
+
+    When the module source is given, a top-level def/class of that name counts as local
+    even if an imported decorator replaced it with a wrapper that has no __wrapped__
+    (its globals then point at the decorator's module).
+    """
+    if name is not None and source is not None and name in _locally_defined_names(source):
+        return namespace.get(name) is obj
+    target = inspect.unwrap(obj) if callable(obj) else obj
+    globals_ = getattr(target, "__globals__", None)
+    if globals_ is not None:
+        return globals_ is namespace
+    module_name = namespace.get("__name__")
+    return module_name is not None and getattr(target, "__module__", None) == module_name
+
+
 class ToolHandler(ABC):
     """Abstract base class for managing bot tool operations.
 
@@ -734,6 +818,41 @@ class ToolHandler(ABC):
         """
         raise NotImplementedError("You must implement this method in a subclass")
 
+    def _cancellation_results(self, requests: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Error results for tool calls that Ctrl+C stopped or kept from running.
+
+        Built from each request's identity only: arguments are not parsed, because a
+        call with unparseable arguments still needs an answer, and an exception here
+        would replace the KeyboardInterrupt being handled.
+        """
+        cancelled = []
+        for request_schema in requests:
+            if not request_schema:
+                continue
+            try:
+                tool_name, _ = self.tool_name_and_input(request_schema)
+            except Exception:
+                tool_name = ""  # arguments don't parse; the call is still answered
+            if tool_name is None:
+                continue  # exec_requests skips these too, so they never get a result
+            try:
+                cancelled.append(self.generate_error_schema(request_schema, "Cancelled by user (Ctrl+C)"))
+            except Exception:
+                pass
+        return cancelled
+
+    def _merge_cancellations(
+        self, requests: List[Dict[str, Any]], recorded: Dict[int, Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Results in request order: the recorded ones, and a cancellation for every other call."""
+        results: List[Dict[str, Any]] = []
+        for index, request_schema in enumerate(requests):
+            if index in recorded:
+                results.append(recorded[index])
+            else:
+                results.extend(self._cancellation_results([request_schema]))
+        return results
+
     @abstractmethod
     def generate_error_schema(self, request_schema: Dict[str, Any], error_msg: str) -> Dict[str, Any]:
         """Generate an error response schema. Must be implemented per provider.
@@ -821,251 +940,283 @@ class ToolHandler(ABC):
         if TRACING_AVAILABLE and tracer:
             with tracer.start_as_current_span("tools.execute_all") as span:
                 span.set_attribute("tool.count", len(requests))
-                for request_schema in requests:
-                    tool_name, input_kwargs = self.tool_name_and_input(request_schema)
-                    if tool_name is None:
-                        continue
+                recorded: Dict[int, Dict[str, Any]] = {}
+                try:
+                    for index, request_schema in enumerate(requests):
+                        tool_name, input_kwargs = self.tool_name_and_input(request_schema)
+                        if tool_name is None:
+                            continue
 
-                    with tracer.start_as_current_span(f"tool.{tool_name}") as tool_span:
-                        tool_span.set_attribute("tool.name", tool_name)
+                        with tracer.start_as_current_span(f"tool.{tool_name}") as tool_span:
+                            tool_span.set_attribute("tool.name", tool_name)
 
-                        # Invoke on_tool_start callback
-                        if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
-                            try:
-                                self.bot.callbacks.on_tool_start(
-                                    tool_name, metadata={"request": request_schema, "tool_args": input_kwargs}
-                                )
-                            except Exception:
-                                pass
-
-                        import time
-
-                        tool_start_time = time.time()
-
-                        try:
-                            if tool_name not in self.function_map:
-                                raise ToolNotFoundError(f"Tool '{tool_name}' not found in function map")
-                            func = self.function_map[tool_name]
-
-                            # Inject _bot parameter if function signature includes it
-                            sig = inspect.signature(func)
-                            if "_bot" in sig.parameters:
-                                # Create a copy to avoid modifying the original kwargs
-                                call_kwargs = input_kwargs.copy()
-                                call_kwargs["_bot"] = getattr(self, "bot", None)
-                                output_kwargs = func(**call_kwargs)
-                            else:
-                                output_kwargs = func(**input_kwargs)
-
-                            response_schema = self.generate_response_schema(request_schema, output_kwargs)
-
-                            # Record metrics for successful tool execution
-                            tool_duration = time.time() - tool_start_time
-                            if METRICS_AVAILABLE and metrics:
-                                try:
-                                    metrics.record_tool_execution(tool_duration, tool_name, success=True)
-                                except Exception:
-                                    pass
-
-                            # Invoke on_tool_complete callback
+                            # Invoke on_tool_start callback
                             if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
                                 try:
-                                    self.bot.callbacks.on_tool_complete(
-                                        tool_name, output_kwargs, metadata={"duration": tool_duration}
+                                    self.bot.callbacks.on_tool_start(
+                                        tool_name, metadata={"request": request_schema, "tool_args": input_kwargs}
                                     )
                                 except Exception:
                                     pass
 
-                            tool_span.set_attribute("tool.status", "success")
-                            if isinstance(output_kwargs, str):
-                                tool_span.set_attribute("tool.result_length", len(output_kwargs))
-                        except ToolNotFoundError as e:
-                            error_msg = "Error: Tool not found.\n\n" + str(e)
-                            response_schema = self.generate_error_schema(request_schema, error_msg)
+                            import time
 
-                            # Record error metrics
-                            tool_duration = time.time() - tool_start_time
-                            if METRICS_AVAILABLE and metrics:
-                                try:
-                                    metrics.record_tool_execution(tool_duration, tool_name, success=False)
-                                    metrics.record_tool_failure(tool_name, "ToolNotFoundError")
-                                except Exception:
-                                    pass
+                            tool_start_time = time.time()
 
-                            # Invoke on_tool_error callback
-                            if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
-                                try:
-                                    self.bot.callbacks.on_tool_error(tool_name, e, metadata={"duration": tool_duration})
-                                except Exception:
-                                    pass
+                            try:
+                                if tool_name not in self.function_map:
+                                    raise ToolNotFoundError(f"Tool '{tool_name}' not found in function map")
+                                func = self.function_map[tool_name]
 
-                            tool_span.set_attribute("tool.status", "error")
-                            tool_span.set_attribute("tool.error_type", "ToolNotFoundError")
-                            tool_span.record_exception(e)
-                        except TypeError as e:
-                            error_msg = f"Invalid arguments for tool '{tool_name}': {str(e)}"
-                            response_schema = self.generate_error_schema(request_schema, error_msg)
+                                # Inject _bot parameter if function signature includes it
+                                sig = inspect.signature(func)
+                                if "_bot" in sig.parameters:
+                                    # Create a copy to avoid modifying the original kwargs
+                                    call_kwargs = input_kwargs.copy()
+                                    call_kwargs["_bot"] = getattr(self, "bot", None)
+                                    output_kwargs = func(**call_kwargs)
+                                else:
+                                    output_kwargs = func(**input_kwargs)
 
-                            # Record error metrics
-                            tool_duration = time.time() - tool_start_time
-                            if METRICS_AVAILABLE and metrics:
-                                try:
-                                    metrics.record_tool_execution(tool_duration, tool_name, success=False)
-                                    metrics.record_tool_failure(tool_name, "TypeError")
-                                except Exception:
-                                    pass
+                                response_schema = self.generate_response_schema(request_schema, output_kwargs)
 
-                            # Invoke on_tool_error callback
-                            if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
-                                try:
-                                    self.bot.callbacks.on_tool_error(tool_name, e, metadata={"duration": tool_duration})
-                                except Exception:
-                                    pass
+                                recorded[index] = response_schema
 
-                            tool_span.set_attribute("tool.status", "error")
-                            tool_span.set_attribute("tool.error_type", "TypeError")
-                            tool_span.record_exception(e)
-                        except Exception as e:
-                            error_msg = f"Unexpected error while executing tool '{tool_name}': {str(e)}"
-                            response_schema = self.generate_error_schema(request_schema, error_msg)
+                                # Record metrics for successful tool execution
+                                tool_duration = time.time() - tool_start_time
+                                if METRICS_AVAILABLE and metrics:
+                                    try:
+                                        metrics.record_tool_execution(tool_duration, tool_name, success=True)
+                                    except Exception:
+                                        pass
 
-                            # Record error metrics
-                            tool_duration = time.time() - tool_start_time
-                            if METRICS_AVAILABLE and metrics:
-                                try:
-                                    metrics.record_tool_execution(tool_duration, tool_name, success=False)
-                                    metrics.record_tool_failure(tool_name, type(e).__name__)
-                                except Exception:
-                                    pass
+                                # Invoke on_tool_complete callback
+                                if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
+                                    try:
+                                        self.bot.callbacks.on_tool_complete(
+                                            tool_name, output_kwargs, metadata={"duration": tool_duration}
+                                        )
+                                    except Exception:
+                                        pass
 
-                            # Invoke on_tool_error callback
-                            if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
-                                try:
-                                    self.bot.callbacks.on_tool_error(tool_name, e, metadata={"duration": tool_duration})
-                                except Exception:
-                                    pass
+                                tool_span.set_attribute("tool.status", "success")
+                                if isinstance(output_kwargs, str):
+                                    tool_span.set_attribute("tool.result_length", len(output_kwargs))
+                            except ToolNotFoundError as e:
+                                error_msg = "Error: Tool not found.\n\n" + str(e)
+                                response_schema = self.generate_error_schema(request_schema, error_msg)
+                                recorded[index] = response_schema
 
-                            tool_span.set_attribute("tool.status", "error")
-                            tool_span.set_attribute("tool.error_type", type(e).__name__)
-                            tool_span.record_exception(e)
+                                # Record error metrics
+                                tool_duration = time.time() - tool_start_time
+                                if METRICS_AVAILABLE and metrics:
+                                    try:
+                                        metrics.record_tool_execution(tool_duration, tool_name, success=False)
+                                        metrics.record_tool_failure(tool_name, "ToolNotFoundError")
+                                    except Exception:
+                                        pass
 
-                        results.append(response_schema)
+                                # Invoke on_tool_error callback
+                                if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
+                                    try:
+                                        self.bot.callbacks.on_tool_error(tool_name, e, metadata={"duration": tool_duration})
+                                    except Exception:
+                                        pass
+
+                                tool_span.set_attribute("tool.status", "error")
+                                tool_span.set_attribute("tool.error_type", "ToolNotFoundError")
+                                tool_span.record_exception(e)
+                            except TypeError as e:
+                                error_msg = f"Invalid arguments for tool '{tool_name}': {str(e)}"
+                                response_schema = self.generate_error_schema(request_schema, error_msg)
+                                recorded[index] = response_schema
+
+                                # Record error metrics
+                                tool_duration = time.time() - tool_start_time
+                                if METRICS_AVAILABLE and metrics:
+                                    try:
+                                        metrics.record_tool_execution(tool_duration, tool_name, success=False)
+                                        metrics.record_tool_failure(tool_name, "TypeError")
+                                    except Exception:
+                                        pass
+
+                                # Invoke on_tool_error callback
+                                if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
+                                    try:
+                                        self.bot.callbacks.on_tool_error(tool_name, e, metadata={"duration": tool_duration})
+                                    except Exception:
+                                        pass
+
+                                tool_span.set_attribute("tool.status", "error")
+                                tool_span.set_attribute("tool.error_type", "TypeError")
+                                tool_span.record_exception(e)
+                            except Exception as e:
+                                error_msg = f"Unexpected error while executing tool '{tool_name}': {str(e)}"
+                                response_schema = self.generate_error_schema(request_schema, error_msg)
+                                recorded[index] = response_schema
+
+                                # Record error metrics
+                                tool_duration = time.time() - tool_start_time
+                                if METRICS_AVAILABLE and metrics:
+                                    try:
+                                        metrics.record_tool_execution(tool_duration, tool_name, success=False)
+                                        metrics.record_tool_failure(tool_name, type(e).__name__)
+                                    except Exception:
+                                        pass
+
+                                # Invoke on_tool_error callback
+                                if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
+                                    try:
+                                        self.bot.callbacks.on_tool_error(tool_name, e, metadata={"duration": tool_duration})
+                                    except Exception:
+                                        pass
+
+                                tool_span.set_attribute("tool.status", "error")
+                                tool_span.set_attribute("tool.error_type", type(e).__name__)
+                                tool_span.record_exception(e)
+                except KeyboardInterrupt:
+                    # Ctrl+C: keep every result already recorded (a tool that finished keeps its
+                    # outcome even if a callback was interrupted), answer every other call with a
+                    # cancellation without running it, then let Ctrl+C through. recorded[index] is
+                    # a single store, so a call is either answered there or cancelled here, never both.
+                    results = self._merge_cancellations(requests, recorded)
+                    self.results = results
+                    raise
+
+                results = [recorded[i] for i in sorted(recorded)]
 
                 self.results = results
                 return results
         else:
             # Non-tracing path
-            for request_schema in requests:
-                tool_name, input_kwargs = self.tool_name_and_input(request_schema)
-                if tool_name is None:
-                    continue
+            recorded: Dict[int, Dict[str, Any]] = {}
+            try:
+                for index, request_schema in enumerate(requests):
+                    tool_name, input_kwargs = self.tool_name_and_input(request_schema)
+                    if tool_name is None:
+                        continue
 
-                # Invoke on_tool_start callback
-                if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
+                    # Invoke on_tool_start callback
+                    if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
+                        try:
+                            self.bot.callbacks.on_tool_start(
+                                tool_name, metadata={"request": request_schema, "tool_args": input_kwargs}
+                            )
+                        except Exception:
+                            pass
+
+                    import time
+
+                    tool_start_time = time.time()
+
                     try:
-                        self.bot.callbacks.on_tool_start(
-                            tool_name, metadata={"request": request_schema, "tool_args": input_kwargs}
-                        )
-                    except Exception:
-                        pass
+                        if tool_name not in self.function_map:
+                            raise ToolNotFoundError(f"Tool '{tool_name}' not found in function map")
+                        func = self.function_map[tool_name]
 
-                import time
+                        # Inject _bot parameter if function signature includes it
+                        sig = inspect.signature(func)
+                        if "_bot" in sig.parameters:
+                            # Create a copy to avoid modifying the original kwargs
+                            call_kwargs = input_kwargs.copy()
+                            call_kwargs["_bot"] = getattr(self, "bot", None)
+                            output_kwargs = func(**call_kwargs)
+                        else:
+                            output_kwargs = func(**input_kwargs)
 
-                tool_start_time = time.time()
+                        response_schema = self.generate_response_schema(request_schema, output_kwargs)
 
-                try:
-                    if tool_name not in self.function_map:
-                        raise ToolNotFoundError(f"Tool '{tool_name}' not found in function map")
-                    func = self.function_map[tool_name]
+                        recorded[index] = response_schema
 
-                    # Inject _bot parameter if function signature includes it
-                    sig = inspect.signature(func)
-                    if "_bot" in sig.parameters:
-                        # Create a copy to avoid modifying the original kwargs
-                        call_kwargs = input_kwargs.copy()
-                        call_kwargs["_bot"] = getattr(self, "bot", None)
-                        output_kwargs = func(**call_kwargs)
-                    else:
-                        output_kwargs = func(**input_kwargs)
+                        # Record metrics for successful tool execution
+                        tool_duration = time.time() - tool_start_time
+                        if METRICS_AVAILABLE and metrics:
+                            try:
+                                metrics.record_tool_execution(tool_duration, tool_name, success=True)
+                            except Exception:
+                                pass
 
-                    response_schema = self.generate_response_schema(request_schema, output_kwargs)
+                        # Invoke on_tool_complete callback
+                        if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
+                            try:
+                                self.bot.callbacks.on_tool_complete(
+                                    tool_name, output_kwargs, metadata={"duration": tool_duration}
+                                )
+                            except Exception:
+                                pass
 
-                    # Record metrics for successful tool execution
-                    tool_duration = time.time() - tool_start_time
-                    if METRICS_AVAILABLE and metrics:
-                        try:
-                            metrics.record_tool_execution(tool_duration, tool_name, success=True)
-                        except Exception:
-                            pass
+                    except ToolNotFoundError as e:
+                        error_msg = "Error: Tool not found.\n\n" + str(e)
+                        response_schema = self.generate_error_schema(request_schema, error_msg)
+                        recorded[index] = response_schema
 
-                    # Invoke on_tool_complete callback
-                    if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
-                        try:
-                            self.bot.callbacks.on_tool_complete(tool_name, output_kwargs, metadata={"duration": tool_duration})
-                        except Exception:
-                            pass
+                        # Record error metrics
+                        tool_duration = time.time() - tool_start_time
+                        if METRICS_AVAILABLE and metrics:
+                            try:
+                                metrics.record_tool_execution(tool_duration, tool_name, success=False)
+                                metrics.record_tool_failure(tool_name, "ToolNotFoundError")
+                            except Exception:
+                                pass
 
-                except ToolNotFoundError as e:
-                    error_msg = "Error: Tool not found.\n\n" + str(e)
-                    response_schema = self.generate_error_schema(request_schema, error_msg)
+                        # Invoke on_tool_error callback
+                        if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
+                            try:
+                                self.bot.callbacks.on_tool_error(tool_name, e, metadata={"duration": tool_duration})
+                            except Exception:
+                                pass
 
-                    # Record error metrics
-                    tool_duration = time.time() - tool_start_time
-                    if METRICS_AVAILABLE and metrics:
-                        try:
-                            metrics.record_tool_execution(tool_duration, tool_name, success=False)
-                            metrics.record_tool_failure(tool_name, "ToolNotFoundError")
-                        except Exception:
-                            pass
+                    except TypeError as e:
+                        error_msg = f"Invalid arguments for tool '{tool_name}': {str(e)}"
+                        response_schema = self.generate_error_schema(request_schema, error_msg)
+                        recorded[index] = response_schema
 
-                    # Invoke on_tool_error callback
-                    if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
-                        try:
-                            self.bot.callbacks.on_tool_error(tool_name, e, metadata={"duration": tool_duration})
-                        except Exception:
-                            pass
+                        # Record error metrics
+                        tool_duration = time.time() - tool_start_time
+                        if METRICS_AVAILABLE and metrics:
+                            try:
+                                metrics.record_tool_execution(tool_duration, tool_name, success=False)
+                                metrics.record_tool_failure(tool_name, "TypeError")
+                            except Exception:
+                                pass
 
-                except TypeError as e:
-                    error_msg = f"Invalid arguments for tool '{tool_name}': {str(e)}"
-                    response_schema = self.generate_error_schema(request_schema, error_msg)
+                        # Invoke on_tool_error callback
+                        if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
+                            try:
+                                self.bot.callbacks.on_tool_error(tool_name, e, metadata={"duration": tool_duration})
+                            except Exception:
+                                pass
 
-                    # Record error metrics
-                    tool_duration = time.time() - tool_start_time
-                    if METRICS_AVAILABLE and metrics:
-                        try:
-                            metrics.record_tool_execution(tool_duration, tool_name, success=False)
-                            metrics.record_tool_failure(tool_name, "TypeError")
-                        except Exception:
-                            pass
+                    except Exception as e:
+                        error_msg = f"Unexpected error while executing tool '{tool_name}': {str(e)}"
+                        response_schema = self.generate_error_schema(request_schema, error_msg)
+                        recorded[index] = response_schema
 
-                    # Invoke on_tool_error callback
-                    if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
-                        try:
-                            self.bot.callbacks.on_tool_error(tool_name, e, metadata={"duration": tool_duration})
-                        except Exception:
-                            pass
+                        # Record error metrics
+                        tool_duration = time.time() - tool_start_time
+                        if METRICS_AVAILABLE and metrics:
+                            try:
+                                metrics.record_tool_execution(tool_duration, tool_name, success=False)
+                                metrics.record_tool_failure(tool_name, type(e).__name__)
+                            except Exception:
+                                pass
 
-                except Exception as e:
-                    error_msg = f"Unexpected error while executing tool '{tool_name}': {str(e)}"
-                    response_schema = self.generate_error_schema(request_schema, error_msg)
+                        # Invoke on_tool_error callback
+                        if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
+                            try:
+                                self.bot.callbacks.on_tool_error(tool_name, e, metadata={"duration": tool_duration})
+                            except Exception:
+                                pass
+            except KeyboardInterrupt:
+                # Ctrl+C: keep every result already recorded (a tool that finished keeps its
+                # outcome even if a callback was interrupted), answer every other call with a
+                # cancellation without running it, then let Ctrl+C through. recorded[index] is
+                # a single store, so a call is either answered there or cancelled here, never both.
+                results = self._merge_cancellations(requests, recorded)
+                self.results = results
+                raise
 
-                    # Record error metrics
-                    tool_duration = time.time() - tool_start_time
-                    if METRICS_AVAILABLE and metrics:
-                        try:
-                            metrics.record_tool_execution(tool_duration, tool_name, success=False)
-                            metrics.record_tool_failure(tool_name, type(e).__name__)
-                        except Exception:
-                            pass
-
-                    # Invoke on_tool_error callback
-                    if hasattr(self, "bot") and self.bot and hasattr(self.bot, "callbacks") and self.bot.callbacks:
-                        try:
-                            self.bot.callbacks.on_tool_error(tool_name, e, metadata={"duration": tool_duration})
-                        except Exception:
-                            pass
-
-                results.append(response_schema)
+            results = [recorded[i] for i in sorted(recorded)]
 
             self.results = results
             return results
@@ -1409,6 +1560,12 @@ class ToolHandler(ABC):
                 # This is a dynamic function - store it directly without creating a wrapper
                 # The serialization/deserialization will handle it during save/load
                 pass  # Keep the original function as-is
+        else:
+            # A context made elsewhere (another handler, or a loaded bot) must also be
+            # recorded here, or save() lists the tool under a module it never writes.
+            module_context = func.__module_context__
+            if module_context.file_path not in self.modules:
+                self.modules[module_context.file_path] = module_context
 
         # Check if a tool with this name already exists and replace it
         tool_name = func.__name__
@@ -1677,7 +1834,7 @@ class ToolHandler(ABC):
                 )
                 self.modules[dynamic_module.__file__] = module_context
                 for name, func in inspect.getmembers(dynamic_module, inspect.isfunction):
-                    if not name.startswith("_"):
+                    if not name.startswith("_") and _defined_in(func, dynamic_module.__dict__, name, source):
                         func.__module_context__ = module_context
                         self.add_tool(func)
             except Exception as e:
@@ -1875,7 +2032,7 @@ class ToolHandler(ABC):
 
         return source
 
-    def to_dict(self, for_persistence: bool = True) -> Dict[str, Any]:
+    def to_dict(self, for_persistence: bool = True, json_safe_globals: bool = True) -> Dict[str, Any]:
         """Serialize the ToolHandler state to a dictionary.
 
         Converts the complete state of the ToolHandler into a dictionary format
@@ -1885,6 +2042,9 @@ class ToolHandler(ABC):
             for_persistence (bool): If True, performs full serialization including
                 globals for disk storage. If False, skips globals serialization
                 for in-memory deepcopy operations (avoids circular reference issues).
+            json_safe_globals (bool): If True (disk save), list/dict globals that
+                JSON can't write are dropped. Pass False for in-memory copies, which
+                keep those containers so copied tools can still read them.
 
         Returns:
             Dict[str, Any]: Dictionary containing:
@@ -1930,7 +2090,9 @@ class ToolHandler(ABC):
             # Only serialize globals for disk persistence
             # For deepcopy, skip globals to avoid circular reference issues with tool functions
             if for_persistence:
-                module_details[file_path]["globals"] = self._serialize_globals(module_context.namespace.__dict__)
+                module_details[file_path]["globals"] = self._serialize_globals(
+                    module_context.namespace.__dict__, json_safe=json_safe_globals
+                )
 
         for name, func in self.function_map.items():
             module_context = getattr(func, "__module_context__", None)
@@ -2027,18 +2189,53 @@ class ToolHandler(ABC):
 
         return result
 
-    def _serialize_globals(self, namespace_dict: dict) -> dict:
-        """Serialize globals including modules and other necessary objects."""
+    def _serialize_globals(self, namespace_dict: dict, json_safe: bool = True) -> dict:
+        """Serialize globals including modules and other necessary objects.
+
+        Parameters:
+            json_safe (bool): Drop list/dict globals that JSON can't write. True for
+                disk saves; False for in-memory copies (deepcopy), which never go
+                through JSON and must keep those values for the copied tools.
+        """
         import base64
         import hashlib
 
         import dill
 
         serialized = {}
+        referenced = None  # names local functions read; computed only if needed
         for k, v in namespace_dict.items():
             if k.startswith("__"):
                 continue
-            if isinstance(v, (int, float, str, bool, list, dict)):
+            if isinstance(v, (int, float, str, bool)):
+                serialized[k] = v
+            elif isinstance(v, (list, dict)):
+                # Containers can hold objects JSON can't write (e.g. LOOKUPS = [{1, 2}], or a
+                # module-level pytestmark list). In-memory copies keep them as they are. Disk
+                # saves store them with dill instead; only if dill can't either is the value
+                # dropped, and then only when no tool in this module reads it.
+                if json_safe:
+                    try:
+                        json.dumps(v)
+                    except (TypeError, ValueError):
+                        try:
+                            pickled_value = dill.dumps(v)
+                        except Exception as e:
+                            if referenced is None:
+                                referenced = _globals_read_by_local_functions(namespace_dict)
+                            if k in referenced:
+                                raise ValueError(
+                                    f"Can't save global '{k}': a tool reads it, and neither JSON nor dill "
+                                    f"can store its value ({type(e).__name__}: {e}). Make it JSON- or "
+                                    "pickle-friendly, or build it inside the tool."
+                                ) from e
+                            continue
+                        serialized[k] = {
+                            "__pickled_value__": True,
+                            "pickled": base64.b64encode(pickled_value).decode("ascii"),
+                            "hash": hashlib.sha256(pickled_value).hexdigest(),
+                        }
+                        continue
                 serialized[k] = v
             elif isinstance(v, types.ModuleType):
                 serialized[k] = {
@@ -2387,15 +2584,19 @@ class ToolHandler(ABC):
                     if (original_path_matches or remapped_path_matches) and func_name in module.__dict__:
                         func = module.__dict__[func_name]
                         if callable(func):
-                            func.__module_context__ = module_context
+                            if _defined_in(func, module.__dict__, func_name, source):
+                                func.__module_context__ = module_context
                             handler.function_map[func_name] = func
 
                 # Store all callable functions from this module for registry restoration
                 for name, obj in module.__dict__.items():
                     if callable(obj) and not name.startswith("_"):
                         try:
-                            # Try to set module context - some objects (like typing._SpecialForm) don't allow it
-                            obj.__module_context__ = module_context
+                            # Tag only what this module defined: imported callables are shared,
+                            # process-wide objects (see _defined_in).
+                            if _defined_in(obj, module.__dict__, name, source):
+                                # Some objects (like typing._SpecialForm) don't allow it
+                                obj.__module_context__ = module_context
                             all_module_functions[name] = obj
                         except (AttributeError, TypeError):
                             # Skip objects that don't allow attribute assignment
@@ -2605,6 +2806,16 @@ class ToolHandler(ABC):
                 except Exception:
                     # Silently skip - source code execution will handle this
                     pass
+            elif isinstance(v, dict) and v.get("__pickled_value__"):
+                # A list/dict global that JSON couldn't write (see _serialize_globals).
+                try:
+                    pickled_value = base64.b64decode(v["pickled"].encode("ascii"))
+                    if "hash" in v and hashlib.sha256(pickled_value).hexdigest() != v["hash"]:
+                        print(f"Warning: Hash mismatch for global {k} - skipping deserialization")
+                        continue
+                    module_dict[k] = dill.loads(pickled_value)
+                except Exception as e:
+                    print(f"Warning: Could not restore global {k}: {e}")
             elif isinstance(v, dict) and v.get("__imported_callable__"):
                 # Reconstruct imported callable (decorator, imported function)
                 # from pickled data with hash verification
@@ -2931,7 +3142,7 @@ class Bot(ABC):
         name: str,
         role: str,
         role_description: str,
-        conversation: Optional[ConversationNode] = ConversationNode._create_empty(),
+        conversation: Optional[ConversationNode] = None,
         tool_handler: Optional[ToolHandler] = None,
         mailbox: Optional[Mailbox] = None,
         autosave: bool = True,
@@ -2963,7 +3174,8 @@ class Bot(ABC):
         self.temperature = temperature
         self.role = role
         self.role_description = role_description
-        self.conversation: ConversationNode = conversation
+        # A fresh root per bot: a shared default node would leak replies between bots
+        self.conversation: ConversationNode = conversation if conversation is not None else ConversationNode._create_empty()
         self.system_message = ""
         self.tool_handler = tool_handler
         self.mailbox = mailbox
@@ -3198,17 +3410,24 @@ class Bot(ABC):
                     text, role, data = self.mailbox.process_response(response, self)
                     self.conversation = self.conversation._add_reply(content=text, role=role, **data)
                     self.conversation._add_tool_calls(self.tool_handler.requests)
+                    calls_node = self.conversation
+                    try:
+                        # Invoke callback to display bot response before tools execute
+                        if self.callbacks:
+                            try:
+                                self.callbacks.on_api_call_complete(
+                                    metadata={"bot_response": text, "tool_count": len(self.tool_handler.requests)}
+                                )
+                            except Exception as e:
+                                logger.warning(f"Callback on_api_call_complete failed: {e}")
 
-                    # Invoke callback to display bot response before tools execute
-                    if self.callbacks:
-                        try:
-                            self.callbacks.on_api_call_complete(
-                                metadata={"bot_response": text, "tool_count": len(self.tool_handler.requests)}
-                            )
-                        except Exception as e:
-                            logger.warning(f"Callback on_api_call_complete failed: {e}")
-
-                    _ = self.tool_handler.exec_requests()
+                        _ = self.tool_handler.exec_requests()
+                    except KeyboardInterrupt:
+                        # From the moment the calls are on the node, Ctrl+C (in the callback, or during
+                        # the tools) must still leave a result for every call: the next request is
+                        # rejected otherwise. Then let Ctrl+C reach the caller.
+                        self._store_interrupted_tool_results(calls_node)
+                        raise
                     span.set_attribute("tool.result_count", len(self.tool_handler.results))
                     self.conversation._add_tool_results(self.tool_handler.results)
                     return (text, self.conversation)
@@ -3223,21 +3442,42 @@ class Bot(ABC):
                 text, role, data = self.mailbox.process_response(response, self)
                 self.conversation = self.conversation._add_reply(content=text, role=role, **data)
                 self.conversation._add_tool_calls(self.tool_handler.requests)
+                calls_node = self.conversation
+                try:
+                    # Invoke callback to display bot response before tools execute
+                    if self.callbacks:
+                        try:
+                            self.callbacks.on_api_call_complete(
+                                metadata={"bot_response": text, "tool_count": len(self.tool_handler.requests)}
+                            )
+                        except Exception as e:
+                            logger.warning(f"Callback on_api_call_complete failed: {e}")
 
-                # Invoke callback to display bot response before tools execute
-                if self.callbacks:
-                    try:
-                        self.callbacks.on_api_call_complete(
-                            metadata={"bot_response": text, "tool_count": len(self.tool_handler.requests)}
-                        )
-                    except Exception as e:
-                        logger.warning(f"Callback on_api_call_complete failed: {e}")
-
-                _ = self.tool_handler.exec_requests()
+                    _ = self.tool_handler.exec_requests()
+                except KeyboardInterrupt:
+                    # From the moment the calls are on the node, Ctrl+C (in the callback, or during
+                    # the tools) must still leave a result for every call: the next request is
+                    # rejected otherwise. Then let Ctrl+C reach the caller.
+                    self._store_interrupted_tool_results(calls_node)
+                    raise
                 self.conversation._add_tool_results(self.tool_handler.results)
                 return (text, self.conversation)
             except Exception as e:
                 raise e
+
+    def _store_interrupted_tool_results(self, calls_node: ConversationNode) -> None:
+        """Answer every tool call on calls_node after Ctrl+C.
+
+        If the tools ran (fully or partly), exec_requests published the finished results plus
+        cancellations for the rest. If they never started (Ctrl+C in a callback), every call
+        is cancelled without running. The results go to the node that holds the calls, even
+        if a tool moved the cursor (e.g. branch_self) before the interrupt.
+        """
+        handler = self.tool_handler
+        results = handler.results or handler._cancellation_results(handler.requests)
+        handler.results = results
+        if results:
+            calls_node._add_tool_results(results)
 
     def set_system_message(self, message: str) -> None:
         """Set the system-level instructions for the bot.
@@ -3308,6 +3548,7 @@ class Bot(ABC):
             elif key == "conversation":
                 # Use existing conversation serialization
                 data["conversation"] = value._root_dict()
+                data["conversation_cursor"] = value._path_from_root()
             elif key == "tool_handler":
                 # For deepcopy, preserve the tool_handler by reference using dill
                 # This avoids circular reference issues and is more efficient
@@ -3379,6 +3620,9 @@ class Bot(ABC):
         data["bot_class"] = self.__class__.__name__
         data["model_engine"] = self.model_engine.value
         data["conversation"] = self.conversation._root_dict()
+        # The cursor isn't always the last-reply leaf (e.g. after a subagent graft),
+        # so save where it is and restore it on load.
+        data["conversation_cursor"] = self.conversation._path_from_root()
 
         # Preserve tracing state
         if hasattr(self, "_tracing_enabled"):
@@ -3390,7 +3634,7 @@ class Bot(ABC):
         # Validate that all remaining attributes are JSON-serializable
         # This prevents silent data corruption
         for key, value in list(data.items()):
-            if key in ("bot_class", "model_engine", "conversation", "tool_handler", "enable_tracing"):
+            if key in ("bot_class", "model_engine", "conversation", "conversation_cursor", "tool_handler", "enable_tracing"):
                 # These are handled specially above
                 continue
 
@@ -3566,6 +3810,7 @@ class Bot(ABC):
         # - respond: method name that should never be an instance attribute
         excluded_keys = (
             "conversation",
+            "conversation_cursor",
             "tool_handler",
             "tools",
             "callbacks",
@@ -3581,9 +3826,14 @@ class Bot(ABC):
 
         if "conversation" in data and data["conversation"]:
             node_class = Engines.get_conversation_node_class(data["conversation"]["node_class"])
-            bot.conversation = node_class._from_dict(data["conversation"])
-            while bot.conversation.replies:
-                bot.conversation = bot.conversation.replies[-1]
+            root = node_class._from_dict(data["conversation"])
+            cursor = root._follow_path(data.get("conversation_cursor"))
+            if cursor is None:
+                # Older saves have no cursor: follow the last reply down to a leaf.
+                cursor = root
+                while cursor.replies:
+                    cursor = cursor.replies[-1]
+            bot.conversation = cursor
 
         return bot
 
@@ -3663,7 +3913,7 @@ class Bot(ABC):
             if key == "tool_handler":
                 # For tool_handler, use save/load mechanism to avoid circular refs
                 # This properly serializes tools without hitting circular references
-                tool_handler_dict = value.to_dict(for_persistence=True)
+                tool_handler_dict = value.to_dict(for_persistence=True, json_safe_globals=False)
                 new_bot.tool_handler = value.__class__.from_dict(tool_handler_dict)
             elif key == "mailbox":
                 # Mailbox will be reconstructed after all attributes are copied
@@ -3693,6 +3943,10 @@ class Bot(ABC):
             new_bot.mailbox = mailbox_class()
         else:
             new_bot.mailbox = None
+
+        # The rebuilt tool handler must point at the copy, so tools get `_bot` and callbacks
+        if getattr(new_bot, "tool_handler", None) is not None:
+            new_bot.tool_handler.bot = new_bot
 
         return new_bot
 

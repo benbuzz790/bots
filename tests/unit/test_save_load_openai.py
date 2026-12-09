@@ -28,9 +28,12 @@ The tests cover various scenarios including:
 """
 
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("OPENAI_API_KEY"), reason="OPENAI_API_KEY not set - skipping OpenAI integration tests"
-)
+pytestmark = [
+    pytest.mark.api,
+    pytest.mark.skipif(
+        not os.environ.get("OPENAI_API_KEY"), reason="OPENAI_API_KEY not set - skipping OpenAI integration tests"
+    ),
+]
 
 
 @pytest.fixture
@@ -48,7 +51,7 @@ def temp_dir():
 @pytest.fixture
 def bot():
     """Create a test bot instance."""
-    bot = ChatGPT_Bot(name="TestGPT", model_engine=Engines.GPT35TURBO)
+    bot = ChatGPT_Bot(name="TestGPT", model_engine=Engines.GPT4O_MINI)
     yield bot
     # Clean up any .bot files that might have been created in current directory
     import glob
@@ -228,7 +231,7 @@ def test_save_load_empty_bot(temp_dir):
     - Network issues
     - API service availability
     """
-    fresh_bot = ChatGPT_Bot(name="TestGPT", model_engine=Engines.GPT35TURBO)
+    fresh_bot = ChatGPT_Bot(name="TestGPT", model_engine=Engines.GPT4O_MINI)
     save_path = os.path.join(temp_dir, f"empty_{fresh_bot.name}")
     save_path = fresh_bot.save(save_path)
     loaded_bot = Bot.load(save_path)

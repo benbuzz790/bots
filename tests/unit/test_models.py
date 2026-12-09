@@ -3,8 +3,8 @@
 import pytest
 
 from bots.foundation import models
-from bots.foundation.models import Engines, Model, ModelResolutionError, resolve_model
 from bots.foundation.model_registry import MODEL_REGISTRY, get_model_info
+from bots.foundation.models import Engines, Model, ModelResolutionError, resolve_model
 
 _REAL_FETCH = models._fetch_anthropic_models
 

@@ -393,14 +393,14 @@ class TestSwitchCommand:
         from bots.testing.mock_bot import MockBot
 
         # Create a mock bot with Anthropic model
-        bot = MockBot(model_engine=Engines.CLAUDE45_SONNET)
+        bot = MockBot(model_engine=Engines.CLAUDE46_SONNET)
         context = CLIContext()
         handler = SystemHandler()
 
         result = handler.switch(bot, context, [])
 
         # Should show current model
-        assert "claude-sonnet-4-5-20250929" in result
+        assert "claude-sonnet-4-6" in result
         # Should show other Anthropic models
         assert "anthropic" in result.lower()
         # Should show arrow marker for current model
@@ -416,7 +416,7 @@ class TestSwitchCommand:
         from bots.testing.mock_bot import MockBot
 
         # Create a mock bot with Anthropic model
-        bot = MockBot(model_engine=Engines.CLAUDE45_SONNET)
+        bot = MockBot(model_engine=Engines.CLAUDE46_SONNET)
         context = CLIContext()
         handler = SystemHandler()
 
@@ -425,7 +425,7 @@ class TestSwitchCommand:
 
         # Should confirm the switch
         assert "Switched from" in result
-        assert "claude-sonnet-4-5-20250929" in result
+        assert "claude-sonnet-4-6" in result
         assert "claude-haiku-4-5" in result
         # Bot's model should be updated
         assert bot.model_engine == Engines.CLAUDE45_HAIKU
@@ -437,7 +437,7 @@ class TestSwitchCommand:
         from bots.testing.mock_bot import MockBot
 
         # Create a mock bot with Anthropic model
-        bot = MockBot(model_engine=Engines.CLAUDE45_SONNET)
+        bot = MockBot(model_engine=Engines.CLAUDE46_SONNET)
         context = CLIContext()
         handler = SystemHandler()
 
@@ -457,7 +457,7 @@ class TestSwitchCommand:
         from bots.testing.mock_bot import MockBot
 
         # Create a mock bot with Anthropic model
-        bot = MockBot(model_engine=Engines.CLAUDE45_SONNET)
+        bot = MockBot(model_engine=Engines.CLAUDE46_SONNET)
         context = CLIContext()
         handler = SystemHandler()
 
@@ -467,7 +467,7 @@ class TestSwitchCommand:
         # Should reject the switch
         assert "not found" in result.lower()
         # Bot's model should remain unchanged
-        assert bot.model_engine == Engines.CLAUDE45_SONNET
+        assert bot.model_engine == Engines.CLAUDE46_SONNET
 
     def test_switch_with_invalid_model_name(self):
         """Test /switch with invalid model name returns error."""
@@ -475,7 +475,7 @@ class TestSwitchCommand:
         from bots.foundation.base import Engines
         from bots.testing.mock_bot import MockBot
 
-        bot = MockBot(model_engine=Engines.CLAUDE45_SONNET)
+        bot = MockBot(model_engine=Engines.CLAUDE46_SONNET)
         context = CLIContext()
         handler = SystemHandler()
 
@@ -484,7 +484,7 @@ class TestSwitchCommand:
         # Should return error message
         assert "not found" in result.lower()
         # Bot's model should remain unchanged
-        assert bot.model_engine == Engines.CLAUDE45_SONNET
+        assert bot.model_engine == Engines.CLAUDE46_SONNET
 
     def test_switch_shows_model_metadata(self):
         """Test /switch displays model metadata (tokens, cost)."""
@@ -492,7 +492,7 @@ class TestSwitchCommand:
         from bots.foundation.base import Engines
         from bots.testing.mock_bot import MockBot
 
-        bot = MockBot(model_engine=Engines.CLAUDE45_SONNET)
+        bot = MockBot(model_engine=Engines.CLAUDE46_SONNET)
         context = CLIContext()
         handler = SystemHandler()
 

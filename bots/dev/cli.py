@@ -50,6 +50,17 @@ except Exception:
     pass  # If this fails, traces will still show but it's not critical
 
 
+def _context_tokens(metrics) -> int:
+    """Context size of the last request: uncached input plus cached input.
+
+    Anthropic reports cache reads and writes apart from input_tokens, so input_tokens
+    alone understates the context once prompt caching kicks in.
+    """
+    if not metrics:
+        return 0
+    return (metrics.get("input_tokens", 0) or 0) + (metrics.get("cached_tokens", 0) or 0)
+
+
 class EscapeException(Exception):
     """Exception raised when user presses ESC to cancel input."""
 
@@ -823,7 +834,7 @@ class CLIContext:
                 "timestamp": time.time(),
                 "reason": reason,
                 "conversation_depth": self._get_conversation_depth(),
-                "token_count": (self.last_message_metrics.get("input_tokens", 0) if self.last_message_metrics else 0),
+                "token_count": _context_tokens(self.last_message_metrics),
             }
 
             self.bot_backup = backup_bot
@@ -1594,9 +1605,10 @@ class StateHandler:
                         return {"type": "error", "message": f"File not found: {filename}"}
                 else:
                     return {"type": "error", "message": f"File not found: {filename}"}
+            # Bot.load restores the saved cursor (or the last leaf for older saves);
+            # walking to the last reply here would undo it, e.g. by entering a grafted
+            # subagent branch below the main thread's node.
             new_bot = Bot.load(filename)
-            while new_bot.conversation.replies:
-                new_bot.conversation = new_bot.conversation.replies[-1]
 
             # Attach CLI callbacks for proper display
             new_bot.callbacks = RealTimeDisplayCallbacks(context)
@@ -1786,36 +1798,64 @@ class SystemHandler:
 
     def auto(self, bot: Bot, context: CLIContext, args: List[str]) -> str:
         """Run bot autonomously until it stops using tools."""
+        # Keep the raw-mode state local: context.old_terminal_settings holds the
+        # original (cooked) settings saved by CLI.run and restored on /exit, so it
+        # must not be overwritten with settings captured while already in raw mode.
+        old_settings = None
         try:
             import bots.flows.functional_prompts as fp
 
             context.conversation_backup = bot.conversation
             old_settings = setup_raw_mode()
-            context.old_terminal_settings = old_settings
 
             # Check for interrupt before starting
             if check_for_interrupt():
                 restore_terminal(old_settings)
                 return "Autonomous execution interrupted by user"
 
-            # Create dynamic continue prompt using policy with configurable prompts
-            continue_prompt = fp.dynamic_prompts.policy(
-                rules=[
-                    # High token count with cooldown expired -> request context reduction
-                    (
-                        lambda b, i: (
-                            context.last_message_metrics
-                            and context.last_message_metrics.get("input_tokens", 0)
-                            > context.config.remove_context_threshold  # noqa: E501
-                            and context.context_reduction_cooldown <= 0
-                        ),
-                        context.config.auto_mode_reduce_context_prompt,
-                    ),
-                ],
-                default=context.config.auto_mode_neutral_prompt,
-            )
+            def capture_metrics():
+                """Store the metrics of the response that just finished on the context."""
+                try:
+                    from bots.observability import metrics
 
-            # Use prompt_while with the dynamic continue prompt
+                    context.last_message_metrics = metrics.get_and_clear_last_metrics()
+                except Exception:
+                    pass
+
+            def continue_prompt(b: Bot, iteration: int) -> str:
+                """Choose, display and return the prompt for the next /auto turn.
+
+                Runs right before each continuation is sent, so it sees the metrics of the
+                response just received. prompt_while calls no callback after the first
+                response, so capture that one here. The cooldown starts only when a trim
+                prompt is actually sent.
+                """
+                if iteration == 1:
+                    capture_metrics()
+                wants_trim = (
+                    bool(context.last_message_metrics)
+                    and _context_tokens(context.last_message_metrics) > context.config.remove_context_threshold
+                    and context.context_reduction_cooldown <= 0
+                )
+                if wants_trim:
+                    prompt = context.config.auto_mode_reduce_context_prompt
+                    context.context_reduction_cooldown = 3
+                else:
+                    prompt = context.config.auto_mode_neutral_prompt
+                    if context.context_reduction_cooldown > 0:
+                        context.context_reduction_cooldown -= 1
+                if check_for_interrupt():
+                    raise KeyboardInterrupt()
+                pretty(
+                    prompt,
+                    "You",
+                    context.config.width,
+                    context.config.indent,
+                    COLOR_USER,
+                    newline_after_name=False,
+                )
+                return prompt
+
             def stop_on_no_tools(bot: Bot) -> bool:
                 """Determines whether the bot should stop based on the absence of tool requests.
 
@@ -1827,62 +1867,12 @@ class SystemHandler:
                 """
                 return not bot.tool_handler.requests
 
-            # Track iteration count to know when we're past the first prompt
-            iteration_count = [0]
-
             def auto_callback(responses, nodes):
-                # Update cooldown after each iteration
-                """Updates cooldown settings based on input token metrics from the last message.
-
-                Checks if the input tokens from the last message exceed the configured threshold
-                for context removal and adjusts cooldown accordingly.
-
-                Args:
-                    responses: Response data from previous operations.
-                    nodes: Node objects being processed.
-                """
-                if context.last_message_metrics:
-                    last_input_tokens = context.last_message_metrics.get("input_tokens", 0)
-                    if (
-                        last_input_tokens > context.config.remove_context_threshold
-                        and context.context_reduction_cooldown <= 0  # noqa: E501
-                    ):
-                        context.context_reduction_cooldown = 3
-                    elif context.context_reduction_cooldown > 0:
-                        context.context_reduction_cooldown -= 1
-
-                # Capture metrics after each response
-                try:
-                    from bots.observability import metrics
-
-                    context.last_message_metrics = metrics.get_and_clear_last_metrics()
-                except Exception:
-                    pass
-
-                # Check for interrupt
+                """Capture each response's metrics (used by the metrics display and by
+                continue_prompt) and stop on a pending interrupt."""
+                capture_metrics()
                 if check_for_interrupt():
                     raise KeyboardInterrupt()
-
-                # After each iteration, if we're continuing, display next user prompt
-                iteration_count[0] += 1
-                if not stop_on_no_tools(bot):
-                    # NOTE: Metrics are displayed by verbose_callback, not here
-                    # This prevents duplicate display and ensures correct timing (after bot response)
-
-                    # Get the next prompt text
-                    next_prompt = (
-                        continue_prompt(bot, iteration_count[0]) if callable(continue_prompt) else continue_prompt
-                    )  # noqa: E501
-
-                    # Display the user prompt
-                    pretty(
-                        next_prompt,
-                        "You",
-                        context.config.width,
-                        context.config.indent,
-                        COLOR_USER,
-                        newline_after_name=False,
-                    )
 
             # Get the standard callback for display
             display_callback = context.callbacks.get_standard_callback()
@@ -1933,12 +1923,12 @@ class SystemHandler:
             return ""
 
         except KeyboardInterrupt:
-            if context.old_terminal_settings:
-                restore_terminal(context.old_terminal_settings)
+            if old_settings:
+                restore_terminal(old_settings)
             return "\nAutonomous execution interrupted by user"
         except Exception as e:
-            if context.old_terminal_settings:
-                restore_terminal(context.old_terminal_settings)
+            if old_settings:
+                restore_terminal(old_settings)
             return f"Error in autonomous mode: {str(e)}"
 
     def auto_stash(self, bot: Bot, context: CLIContext, args: List[str]) -> str:
@@ -2156,7 +2146,11 @@ class SystemHandler:
             current_provider = current_engine.get_info()["provider"]
 
             # Filter engines by current provider
-            provider_models = [e for e in Engines if e.provider == current_provider and not e.retired and not e.is_latest_shortcut and not e.spec.alias_for]
+            provider_models = [
+                e
+                for e in Engines
+                if e.provider == current_provider and not e.retired and not e.is_latest_shortcut and not e.spec.alias_for
+            ]
 
             output = []
             output.append(f"\nCurrent model: {current_engine.value}\n")
@@ -2200,7 +2194,11 @@ class SystemHandler:
         current_engine = bot.model_engine
         target = args[0]
         current_provider = current_engine.get_info()["provider"]
-        provider_models = [e for e in Engines if e.provider == current_provider and not e.retired and not e.is_latest_shortcut and not e.spec.alias_for]
+        provider_models = [
+            e
+            for e in Engines
+            if e.provider == current_provider and not e.retired and not e.is_latest_shortcut and not e.spec.alias_for
+        ]
 
         # Try to parse as number (1-based index within current provider)
         try:
@@ -2805,6 +2803,46 @@ class CLI:
         """Set pending prefill in session."""
         self.session.pending_prefill = value
 
+    def _get_user_input(self, prompt_text: str) -> str:
+        """Read the next input line, pre-filling any prompt loaded by /p or /r.
+
+        With readline the loaded prompt is inserted into the line for editing.
+        Without readline (e.g. Windows) it is printed, and pressing Enter on an
+        empty line sends it unchanged.
+        """
+        prefill = self.session.pending_prefill
+        self.session.pending_prefill = None
+        if not prefill:
+            return input(prompt_text)
+
+        if HAS_READLINE:
+
+            def startup_hook():
+                readline.insert_text(prefill)
+                readline.redisplay()
+
+            readline.set_startup_hook(startup_hook)
+            try:
+                return input(prompt_text)
+            finally:
+                readline.set_startup_hook(None)
+
+        print(f"Loaded prompt (press Enter to send it, or type a replacement):\n{prefill}")
+        typed = input(prompt_text)
+        return typed if typed.strip() else prefill
+
+    def _display_command_output(self):
+        """Display the output of commands from the last session input, once."""
+        output = self.session.last_command_response
+        if output:
+            pretty(
+                output,
+                "system",
+                self.context.config.width,
+                self.context.config.indent,
+                COLOR_SYSTEM,
+            )
+
     def run(self):
         """Main CLI loop with terminal I/O."""
         try:
@@ -2845,7 +2883,7 @@ class CLI:
                             COLOR_SYSTEM,
                         )
 
-                    user_input = input(f"{COLOR_USER}You: {COLOR_RESET}").strip()
+                    user_input = self._get_user_input(f"{COLOR_USER}You: {COLOR_RESET}").strip()
 
                     # Handle /exit command early
                     if user_input == "/exit":
@@ -2861,21 +2899,9 @@ class CLI:
                     if response == "__EXIT__":
                         raise SystemExit(0)
 
-                    # Display response if not already displayed by callbacks
-                    # The session returns responses for commands, but chat responses
-                    # are displayed by the RealTimeDisplayCallbacks
-                    if response and not user_input.startswith("/") and " /" not in user_input:
-                        # This is a chat response - already displayed by callback
-                        pass
-                    elif response:
-                        # This is a command response - display it
-                        pretty(
-                            response,
-                            "system",
-                            self.context.config.width,
-                            self.context.config.indent,
-                            COLOR_SYSTEM,
-                        )
+                    # Chat replies are displayed by the RealTimeDisplayCallbacks;
+                    # only command output still needs displaying here.
+                    self._display_command_output()
 
                 except KeyboardInterrupt:
                     print("\nUse /exit to quit.")

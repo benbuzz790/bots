@@ -13,6 +13,9 @@ def check_model_registry() -> int:
     Returns:
         0 if validation passes, 1 if there are issues
     """
+    if os.getenv("BOTS_SKIP_MODEL_VALIDATION", "").strip().lower() in ("1", "true", "yes"):
+        print("WARNING: BOTS_SKIP_MODEL_VALIDATION is set - skipping model validation")
+        return 0
     # Only run if ANTHROPIC_API_KEY is available
     api_key = os.getenv("ANTHROPIC_API_KEY")
     if not api_key:
@@ -63,6 +66,10 @@ def check_model_registry() -> int:
         print("WARNING: anthropic package not installed - skipping model validation")
         return 0
     except Exception as e:
+        # Being offline must not block commits; other API errors still fail.
+        if type(e).__name__ in ("APIConnectionError", "APITimeoutError"):
+            print(f"WARNING: Could not reach the Anthropic API - skipping model validation ({e})")
+            return 0
         print(f"ERROR: Error checking model registry: {e}")
         return 1
 

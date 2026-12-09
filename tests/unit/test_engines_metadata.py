@@ -18,7 +18,7 @@ class TestEnginesMetadata:
 
     def test_metadata_returns_correct_type(self):
         """Verify get_info() returns a dictionary."""
-        info = Engines.CLAUDE45_SONNET.get_info()
+        info = Engines.CLAUDE46_SONNET.get_info()
         assert isinstance(info, dict)
 
     def test_metadata_has_required_fields(self):
@@ -76,21 +76,21 @@ class TestBackwardCompatibility:
 
     def test_engines_as_strings_still_work(self):
         """Verify engines can still be used as strings."""
-        engine = Engines.CLAUDE45_SONNET
-        assert engine.value == "claude-sonnet-4-5-20250929"
+        engine = Engines.CLAUDE46_SONNET
+        assert engine.value == "claude-sonnet-4-6"
         # Engines inherit from str, so they work as strings
-        assert engine == "claude-sonnet-4-5-20250929"
+        assert engine == "claude-sonnet-4-6"
 
     def test_get_method_unchanged(self):
         """Verify Engines.get() still works."""
-        engine = Engines.get("claude-sonnet-4-5-20250929")
-        assert engine == Engines.CLAUDE45_SONNET
+        engine = Engines.get("claude-sonnet-4-6")
+        assert engine == Engines.CLAUDE46_SONNET
 
     def test_get_bot_class_unchanged(self):
         """Verify get_bot_class() still works."""
         from bots.foundation.anthropic_bots import AnthropicBot
 
-        bot_class = Engines.get_bot_class(Engines.CLAUDE45_SONNET)
+        bot_class = Engines.get_bot_class(Engines.CLAUDE46_SONNET)
         assert bot_class == AnthropicBot
 
     def test_get_conversation_node_class_unchanged(self):

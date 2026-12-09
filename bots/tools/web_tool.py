@@ -12,6 +12,13 @@ import anthropic
 from bots.dev.decorators import toolify
 
 
+def _sampling(**params):
+    """Pass sampling params only if the installed anthropic SDK still accepts them (SDK 2.x does not)."""
+    from bots.foundation.anthropic_bots import _sdk_accepts_temperature
+
+    return params if _sdk_accepts_temperature() else {}
+
+
 def _validate_question_format(query: str) -> bool:
     """Use a simple Haiku bot to validate if input is formatted as a question.
 
@@ -44,7 +51,7 @@ Answer:"""
         response = client.messages.create(
             model="claude-haiku-4-5-20251001",
             max_tokens=10,
-            temperature=0.0,
+            **_sampling(temperature=0.0),
             messages=[{"role": "user", "content": validation_prompt}],
         )
 
@@ -122,7 +129,7 @@ def web_search(question: str) -> str:
         response = client.messages.create(
             model="claude-opus-4-1",
             max_tokens=16384,
-            temperature=0.3,
+            **_sampling(temperature=0.3),
             tools=tools,  # type: ignore[arg-type]
             messages=[{"role": "user", "content": search_prompt}],
         )
@@ -149,12 +156,20 @@ def web_search(question: str) -> str:
                     elif hasattr(block, "type") and block.type == "web_search_tool_result":
                         if hasattr(block, "content") and block.content:
                             for item in block.content:
-                                if isinstance(item, dict) and item.get("type") == "web_search_result":
+                                # The SDK returns objects; older/raw responses use dicts.
+                                if isinstance(item, dict):
+                                    get = item.get
+                                else:
+
+                                    def get(key, default=None, _item=item):
+                                        return getattr(_item, key, default)
+
+                                if get("type") == "web_search_result":
                                     search_results.append(
                                         {
-                                            "title": item.get("title", "No title"),
-                                            "url": item.get("url", "No URL"),
-                                            "age": item.get("page_age", "Unknown age"),
+                                            "title": get("title") or "No title",
+                                            "url": get("url") or "No URL",
+                                            "age": get("page_age") or "Unknown age",
                                         }
                                     )
 

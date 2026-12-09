@@ -15,6 +15,9 @@ import pytest
 
 from bots import AnthropicBot
 
+# Builds real AnthropicBot instances, which need ANTHROPIC_API_KEY.
+pytestmark = pytest.mark.api
+
 
 def test_pickle_bot_attributes():
     """Test picklability of individual bot attributes."""

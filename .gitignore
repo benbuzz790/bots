@@ -40,11 +40,17 @@ oai_api_example.txt
 test_clone_dir/
 *CICD*
 *log*
+# ...but never hide source files that merely contain "log" (e.g. logging_setup.py)
+!*log*.py
 test_results.*
 cli_config.json
 Claude.bot
 large_refactor_tasks.md
 __*
+# ...but package markers must be tracked, or fresh clones and pip installs lose
+# bots.dev.__main__, bots.observability and bots.testing
+!__init__.py
+!__main__.py
 test_functions.py
 test_insert.py
 test_nested.py

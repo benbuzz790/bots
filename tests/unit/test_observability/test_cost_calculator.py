@@ -197,9 +197,9 @@ class TestCalculateCost:
         cost_no_cache = calculate_cost("anthropic", "claude-3-5-sonnet-latest", 1_000_000, 0)
         assert cost_no_cache == 3.00
 
-        # With cache: 1M input tokens, all cached = $2.70 (90% discount means 10% cost)
+        # With cache: 1M input tokens, all cached = $0.30 (90% discount means 10% cost)
         cost_with_cache = calculate_cost("anthropic", "claude-3-5-sonnet-latest", 0, 0, cache_read_tokens=1_000_000)
-        assert cost_with_cache == pytest.approx(2.70, abs=0.01)
+        assert cost_with_cache == pytest.approx(0.30, abs=0.01)
 
     def test_cache_discount_openai(self):
         """Test 50% cache discount for OpenAI."""
@@ -217,9 +217,9 @@ class TestCalculateCost:
         cost_no_cache = calculate_cost("google", "gemini-2.5-pro", 1_000_000, 0)
         assert cost_no_cache == 1.25
 
-        # With cache: 1M input tokens, all cached = $0.9375 (75% discount means 25% cost)
+        # With cache: 1M input tokens, all cached = $0.3125 (75% discount means 25% cost)
         cost_with_cache = calculate_cost("google", "gemini-2.5-pro", 0, 0, cache_read_tokens=1_000_000)
-        assert cost_with_cache == pytest.approx(0.9375, abs=0.01)
+        assert cost_with_cache == pytest.approx(0.3125, abs=0.01)
 
     def test_batch_discount(self):
         """Test 50% batch API discount for all providers."""
@@ -240,15 +240,15 @@ class TestCalculateCost:
 
     def test_combined_cache_and_batch(self):
         """Test combining cache discount and batch API discount."""
-        # Cache discount: 1M cached tokens at 90% discount = $2.70
+        # Cache discount: 1M cached tokens at 90% discount = $0.30
         cost_cached = calculate_cost("anthropic", "claude-3-5-sonnet-latest", 0, 0, cache_read_tokens=1_000_000)
-        assert cost_cached == pytest.approx(2.70, abs=0.01)
+        assert cost_cached == pytest.approx(0.30, abs=0.01)
 
-        # Batch discount on top: $2.70 * 0.5 = $1.35
+        # Batch discount on top: $0.30 * 0.5 = $0.15
         cost_cached_batch = calculate_cost(
             "anthropic", "claude-3-5-sonnet-latest", 0, 0, cache_read_tokens=1_000_000, is_batch=True
         )
-        assert cost_cached_batch == pytest.approx(1.35, abs=0.01)
+        assert cost_cached_batch == pytest.approx(0.15, abs=0.01)
 
     def test_negative_tokens_raises_error(self):
         """Test that negative token counts are handled (converted to 0)."""

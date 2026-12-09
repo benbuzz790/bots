@@ -5,9 +5,11 @@ This module provides configurable mock implementations that can be used for test
 without making actual API calls to LLM services.
 """
 
+import inspect
 import json
 import re
 import time
+import warnings
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Type, Union
 
 from bots.foundation.base import Bot, ConversationNode, Engines, Mailbox, ToolHandler
@@ -35,6 +37,19 @@ class MockConversationNode(ConversationNode):
     def get_test_metadata(self, key: str, default: Any = None) -> Any:
         """Get test-specific metadata from this node."""
         return self._test_metadata.get(key, default)
+
+    def _add_tool_results(self, results: List[Dict[str, Any]]) -> None:
+        """Add tool results like the real provider nodes do.
+
+        Results belong on user nodes; on any other node they are held as
+        pending_results and moved to the next reply by _add_reply.
+        """
+        if self.role == "user":
+            super()._add_tool_results(results)
+        else:
+            existing = {r.get("tool_use_id"): r for r in self.pending_results if r.get("tool_use_id")}
+            new = {r.get("tool_use_id"): r for r in results if r.get("tool_use_id")}
+            self.pending_results = list({**existing, **new}.values())
 
     def count_nodes_with_role(self, role: str) -> int:
         """Count nodes with a specific role in the conversation tree."""
@@ -229,15 +244,30 @@ class MockToolHandler(ToolHandler):
                 response_schema = self.generate_error_schema(request_schema, error_msg)
             else:
                 # Get mock response or use default
+                response_schema = None
                 if tool_name in self._mock_responses:
                     mock_output = self._mock_responses[tool_name]
                 elif tool_name in self.function_map:
-                    # If we have the actual function, we could call it or return a default
-                    mock_output = f"Mock response for {tool_name} with args: {input_kwargs}"
+                    # Call the registered function (e.g. one added via add_mock_tool)
+                    try:
+                        func = self.function_map[tool_name]
+                        call_kwargs = input_kwargs
+                        # Same injection as ToolHandler.exec_requests: tools that take _bot get the bot.
+                        try:
+                            takes_bot = "_bot" in inspect.signature(func).parameters
+                        except (TypeError, ValueError):
+                            takes_bot = False
+                        if takes_bot:
+                            call_kwargs = dict(input_kwargs)
+                            call_kwargs["_bot"] = getattr(self, "bot", None)
+                        mock_output = func(**call_kwargs)
+                    except Exception as e:
+                        response_schema = self.generate_error_schema(request_schema, f"{type(e).__name__}: {e}")
                 else:
                     mock_output = f"Mock tool {tool_name} executed successfully"
 
-                response_schema = self.generate_response_schema(request_schema, mock_output)
+                if response_schema is None:
+                    response_schema = self.generate_response_schema(request_schema, mock_output)
 
             self.results.append(response_schema)
             results.append(response_schema)
@@ -262,6 +292,38 @@ class MockMailbox(Mailbox):
         self._failure_message = "Mock API failure"
         self._response_delay = 0.0
         self._conversation_history = []
+        self._tool_call_queue = []
+        self._tool_call_counter = 0
+
+    def queue_tool_calls(self, calls: List[Dict[str, Any]]) -> None:
+        """Queue tool calls to be returned with the next mock response.
+
+        Each call to this method queues one batch; batches are returned in FIFO
+        order, one batch per send_message. Each tool call is a dict with "name"
+        and "parameters", plus an optional "id" (filled in if missing).
+
+        Args:
+            calls: List of tool-call dicts for one response
+        """
+        supplied = [call["id"] for call in calls if call.get("id")]
+        duplicates = sorted({i for i in supplied if supplied.count(i) > 1})
+        if duplicates:
+            raise ValueError(f"Duplicate tool call IDs in one batch: {duplicates}")
+        taken = set(supplied)
+        batch = []
+        for call in calls:
+            call = dict(call)
+            if not call.get("id"):
+                # Skip generated IDs that a supplied ID already uses; tool results are
+                # matched by ID, so a collision would drop one call's result.
+                while f"mock_call_{self._tool_call_counter}" in taken:
+                    self._tool_call_counter += 1
+                call["id"] = f"mock_call_{self._tool_call_counter}"
+                taken.add(call["id"])
+                self._tool_call_counter += 1
+            call.setdefault("parameters", {})
+            batch.append(call)
+        self._tool_call_queue.append(batch)
 
     def set_response_pattern(self, pattern: str) -> None:
         """Set a response pattern that can include placeholders.
@@ -356,14 +418,23 @@ class MockMailbox(Mailbox):
             response_pattern = self._default_response
 
         # Format the response
-        response_text = response_pattern.format(
-            user_input=user_input,
-            model=bot.model_engine.value if hasattr(bot.model_engine, "value") else str(bot.model_engine),
-            call_count=self._call_count,
-            conversation_length=len(messages),
-        )
+        placeholders = {
+            "user_input": user_input,
+            "model": bot.model_engine.value if hasattr(bot.model_engine, "value") else str(bot.model_engine),
+            "call_count": self._call_count,
+            "conversation_length": len(messages),
+        }
+        try:
+            response_text = response_pattern.format(**placeholders)
+        except (KeyError, IndexError, ValueError):
+            # Pattern contains other braces (e.g. JSON): substitute known placeholders only
+            response_text = response_pattern
+            for key, value in placeholders.items():
+                response_text = response_text.replace("{" + key + "}", str(value))
 
         self._call_count += 1
+
+        prompt_tokens = sum(len(str(msg.get("content", "")).split()) for msg in messages)
 
         # Create mock response structure
         mock_response = {
@@ -371,11 +442,15 @@ class MockMailbox(Mailbox):
             "role": "assistant",
             "model": bot.model_engine.value if hasattr(bot.model_engine, "value") else str(bot.model_engine),
             "usage": {
-                "prompt_tokens": sum(len(msg.get("content", "").split()) for msg in messages),
+                "prompt_tokens": prompt_tokens,
                 "completion_tokens": len(response_text.split()),
-                "total_tokens": sum(len(msg.get("content", "").split()) for msg in messages) + len(response_text.split()),
+                "total_tokens": prompt_tokens + len(response_text.split()),
             },
         }
+
+        # Attach any scripted tool calls (FIFO, one batch per response)
+        if self._tool_call_queue:
+            mock_response["tool_calls"] = self._tool_call_queue.pop(0)
 
         return mock_response
 
@@ -442,10 +517,22 @@ class MockBot(Bot):
         "Latest" shortcuts map to the newest concrete model of that tier we know of,
         so tests stay deterministic and network-free.
         """
-        model = Engines.get(model_engine) or Engines.GPT4
+        model = Engines.get(model_engine)
+        if model is None:
+            warnings.warn(
+                f"MockBot: unknown model {model_engine!r}; falling back to {Engines.GPT4.value}", UserWarning, stacklevel=2
+            )
+            model = Engines.GPT4
         if model.is_latest_shortcut:
             family = model.spec.latest_of
-            candidates = [m for m in Engines if m.value.startswith(f"claude-{family}-") and not m.retired and not m.is_latest_shortcut and not m.spec.alias_for]
+            candidates = [
+                m
+                for m in Engines
+                if m.value.startswith(f"claude-{family}-")
+                and not m.retired
+                and not m.is_latest_shortcut
+                and not m.spec.alias_for
+            ]
             model = candidates[-1] if candidates else Engines.GPT4
         return model
 
@@ -478,7 +565,13 @@ class MockBot(Bot):
         """
         # Convert string to Engines enum if needed
         if isinstance(model_engine, str):
-            model_engine = Engines.get(model_engine) or Engines.GPT4
+            resolved = Engines.get(model_engine)
+            if resolved is None:
+                warnings.warn(
+                    f"MockBot: unknown model {model_engine!r}; falling back to {Engines.GPT4.value}", UserWarning, stacklevel=2
+                )
+                resolved = Engines.GPT4
+            model_engine = resolved
 
         # Create mock components
         mock_tool_handler = MockToolHandler()
@@ -509,6 +602,9 @@ class MockBot(Bot):
             callbacks=callbacks,  # Pass through callbacks parameter
         )
 
+        # Let tools that take _bot receive this bot (as provider bots do).
+        self.tool_handler.bot = self
+
         # Additional mock-specific attributes
         self._response_count = 0
         self._test_metadata = {}
@@ -528,6 +624,14 @@ class MockBot(Bot):
             pattern: Response pattern with optional placeholders
         """
         self.mailbox.add_response_pattern(pattern)
+
+    def queue_tool_calls(self, calls: List[Dict[str, Any]]) -> None:
+        """Queue tool calls for the next response, so the real tool loop runs.
+
+        Args:
+            calls: List of {"name": ..., "parameters": {...}} dicts (optional "id")
+        """
+        self.mailbox.queue_tool_calls(calls)
 
     def set_failure_mode(self, should_fail: bool, message: str = "Mock failure") -> None:
         """Configure the bot to simulate failures.

@@ -984,47 +984,44 @@ class DefinitionRemover(cst.CSTTransformer):
             Set of definition names to remove
         path_elements : List[str]
             Scope path elements (empty for file-level, class name for class-level)
+
+        Only definitions whose enclosing scope path is exactly ``path_elements``
+        (i.e. direct children of the target scope) are removed. Definitions
+        nested inside functions or other classes are left alone.
         """
         self.names_to_remove = names_to_remove
-        self.path_elements = path_elements
+        self.path_elements = list(path_elements)
+        # Names of every enclosing class/function, outermost first
         self.current_path = []
-        self.in_target_scope = False
+
+    def _should_remove(self, name: str) -> bool:
+        # current_path has already been popped, so it is the parent scope path
+        return name in self.names_to_remove and self.current_path == self.path_elements
 
     def visit_ClassDef(self, node: cst.ClassDef) -> None:
         """Track when we enter a class definition."""
         self.current_path.append(node.name.value)
-        # Check if we're in the target scope
-        if self.path_elements and self.current_path == self.path_elements:
-            self.in_target_scope = True
 
     def leave_ClassDef(
         self, original_node: cst.ClassDef, updated_node: cst.ClassDef
     ) -> Union[cst.ClassDef, cst.RemovalSentinel]:
-        """Remove class if it matches and we're at file level."""
+        """Remove class if it is a direct child of the target scope and matches."""
         self.current_path.pop()
-        if len(self.current_path) == 0:
-            self.in_target_scope = False
-
-        # Only remove at file level (no path elements)
-        if not self.path_elements and original_node.name.value in self.names_to_remove:
+        if self._should_remove(original_node.name.value):
             return cst.RemovalSentinel.REMOVE
         return updated_node
+
+    def visit_FunctionDef(self, node: cst.FunctionDef) -> None:
+        """Track when we enter a function so nested definitions are not removed."""
+        self.current_path.append(node.name.value)
 
     def leave_FunctionDef(
         self, original_node: cst.FunctionDef, updated_node: cst.FunctionDef
     ) -> Union[cst.FunctionDef, cst.RemovalSentinel]:
-        """Remove function/method if it matches."""
-        name = original_node.name.value
-
-        # If we're in a class scope (path_elements specified), remove methods
-        if self.path_elements and self.in_target_scope:
-            if name in self.names_to_remove:
-                return cst.RemovalSentinel.REMOVE
-        # If we're at file level (no path_elements), remove file-level functions
-        elif not self.path_elements and len(self.current_path) == 0:
-            if name in self.names_to_remove:
-                return cst.RemovalSentinel.REMOVE
-
+        """Remove function/method if it is a direct child of the target scope and matches."""
+        self.current_path.pop()
+        if self._should_remove(original_node.name.value):
+            return cst.RemovalSentinel.REMOVE
         return updated_node
 
 
@@ -1094,6 +1091,18 @@ def python_view(target_scope: str, max_lines: str = "500") -> str:
         return _process_error(e)
 
 
+def _coerce_bool(value) -> bool:
+    """Interpret a tool argument as a boolean.
+
+    Strings count as true only when they explicitly say so ("true", "1", "yes",
+    "y", "on"); anything else, including "False" and "", is false. This keeps
+    safety flags such as ``delete_a_lot`` off unless clearly requested.
+    """
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "y", "on")
+    return bool(value)
+
+
 def python_edit(target_scope: str, code: str, *, coscope_with: str | None = None, delete_a_lot: bool = False) -> str:
     """
     Edit Python code using pytest-style scope syntax and optional expression matching.
@@ -1142,6 +1151,8 @@ def python_edit(target_scope: str, code: str, *, coscope_with: str | None = None
     str
         Description of what was modified or error message
     """
+    # Tool calls deliver every argument as a string, so "False" must not count as true.
+    delete_a_lot = _coerce_bool(delete_a_lot)
     try:
         file_path, *path_elements = target_scope.split("::")
 
@@ -1675,6 +1686,10 @@ def _handle_file_start_insertion(abs_path: str, tree: cst.Module, new_module: cs
     # Insert new code at the correct position
     combined_body = list(tree.body[:insert_position]) + new_body + list(tree.body[insert_position:])
     modified_tree = tree.with_changes(body=combined_body)
+    if insert_position == 0:
+        # Blank lines before the first statement live in the module header and would end up
+        # above the inserted code. Drop blank-only header lines; keep shebang/encoding/comments.
+        modified_tree = modified_tree.with_changes(header=[line for line in tree.header if line.comment is not None])
     _write_file_bom_safe(abs_path, modified_tree.code)
     return f"Code inserted at start of '{abs_path}' (after docstring/future imports, duplicate imports filtered)."
 

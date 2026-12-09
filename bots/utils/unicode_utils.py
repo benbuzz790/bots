@@ -25,7 +25,10 @@ def clean_unicode_string(text: Any) -> str:
     Args:
         text: Input that may contain BOMs or other problematic characters
     Returns:
-        Cleaned string safe for ASCII encoding contexts
+        String with invalid code points and leading BOMs removed. Whitespace,
+        including leading indentation and the trailing newline, is preserved:
+        this is used for file reads and writes, where stripping it would shift
+        line numbers and drop the final newline.
     """
     if not isinstance(text, str):
         text = str(text)
@@ -33,8 +36,6 @@ def clean_unicode_string(text: Any) -> str:
     cleaned = text.encode("utf-8", errors="ignore").decode("utf-8")
     # Remove BOM specifically
     cleaned = cleaned.lstrip("\ufeff")
-    # Strip whitespace
-    cleaned = cleaned.strip()
     return cleaned
 
 

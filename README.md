@@ -191,7 +191,7 @@ from bots import AnthropicBot, Engines
 from bots.flows.functional_prompts import prompt_while
 
 word = input("Pick a thing: ")
-guesser = AnthropicBot(model_engine=Engines.CLAUDE45_SONNET, temperature=1.0)
+guesser = AnthropicBot(model_engine=Engines.CLAUDE46_SONNET, temperature=1.0)
 
 def judge(bot, iteration):
     """Continue prompt: a fresh judge bot answers the guesser's latest question."""
@@ -203,10 +203,14 @@ def judge(bot, iteration):
         f"Here is the question: {question}"
     )
 
+turns = 0
+
 def solved(bot):
     """Stop condition: end when the judge confirms, with a safety cap on turns."""
+    global turns
+    turns += 1
     judges_answer = bot.conversation.parent.content if bot.conversation.parent else ""
-    return "you got it" in judges_answer.lower() or bot.conversation._node_count() > 40
+    return "you got it" in judges_answer.lower() or turns > 20
 
 prompt_while(
     guesser,

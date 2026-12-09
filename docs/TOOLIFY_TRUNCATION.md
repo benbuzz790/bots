@@ -2,13 +2,13 @@
 ## Overview
 The `@toolify` decorator includes automatic truncation as an emergency measure to prevent context overload from pathological cases where tools return extremely large outputs.
 ## How It Works
-When a tool returns output exceeding 500,000 characters, the decorator automatically truncates the output from the middle while preserving the start and end content. This is an emergency safeguard for extreme cases.
+When a tool returns output exceeding 20,000 characters, the decorator automatically truncates the output from the middle while preserving the start and end content. This is an emergency safeguard for extreme cases.
 ## Default Behavior
 Truncation is **always enabled** with these settings:
-- **Threshold**: 500,000 characters (~5,000 lines at 100 chars/line)
-- **Preserve**: 100,000 characters from start and end
+- **Threshold**: 20,000 characters (~200 lines at 100 chars/line)
+- **Preserve**: 8,000 characters from start and end
 - **Message**: "(tool result truncated from middle to save you from context overload)"
-This is intentionally set very high - it's an emergency measure, not an efficiency technique.
+It is a safeguard against context overload, not an efficiency technique.
 ### Example
 ```python
 from bots.dev.decorators import toolify
@@ -17,23 +17,23 @@ def read_massive_file(filename: str) -> str:
     """Read and return file contents."""
     with open(filename, 'r') as f:
         return f.read()
-# Only if file is > 500,000 chars will output be truncated:
-# [First 100,000 chars]
+# Only if file is > 20,000 chars will output be truncated:
+# [First 8,000 chars]
 #
 # ... (tool result truncated from middle to save you from context overload) ...
 #
-# [Last 100,000 chars]
+# [Last 8,000 chars]
 ```
 ## Use Cases
 This is primarily for pathological cases:
 - Accidentally reading a multi-megabyte file
 - API responses that return unexpectedly large datasets
 - Runaway output generation
-For normal use, outputs should be well under the 500k threshold.
+For normal use, outputs should be well under the 20k threshold.
 ## Backward Compatibility
 This feature is **fully backward compatible**:
 - Existing `@toolify()` usage continues to work unchanged
-- Normal-sized outputs (< 500k chars) are not affected
+- Normal-sized outputs (< 20k chars) are not affected
 - No changes to tool function signatures required
 ## Technical Details
 ### Implementation

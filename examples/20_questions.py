@@ -9,7 +9,7 @@ def main():
     word = input("Pick a thing: ")
 
     guesser_bot = AnthropicBot(
-        model_engine=Engines.CLAUDE45_SONNET,
+        model_engine=Engines.CLAUDE46_SONNET,
         max_tokens=500,
         temperature=1.0,
         autosave=False,
@@ -22,12 +22,16 @@ def main():
     "iteration: question". Please ask your first question.
     """
 
+    turns = 0
+
     def should_stop(bot):
+        # Safety cap: count how many times the condition has run.
+        nonlocal turns
+        turns += 1
         # Check if parent and parent.parent exist before accessing content
         if bot.conversation.parent and bot.conversation.parent.parent and bot.conversation.parent.parent.content:
-            return word in bot.conversation.parent.parent.content or bot.conversation._node_count() > 50
-        # Also check node count even if parent chain doesn't exist
-        return bot.conversation._node_count() > 50
+            return word in bot.conversation.parent.parent.content or turns > 25
+        return turns > 25
 
     def print_callback(responses, nodes):
         print()
@@ -52,7 +56,7 @@ def main():
         else:
             # make a new judge every time.
             judge_bot = AnthropicBot(
-                model_engine=Engines.CLAUDE35_HAIKU,
+                model_engine=Engines.CLAUDE45_HAIKU,
                 max_tokens=12,
                 temperature=0,
                 autosave=False,

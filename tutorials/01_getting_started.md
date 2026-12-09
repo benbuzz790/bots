@@ -28,10 +28,13 @@ my_bot = AnthropicBot(name="HelloBot")
 
 # Add a simple greeting function
 from bots.dev.decorators import toolify
-@toolify
+@toolify()
 def greet(name: str) -> str:
     print( f"Hello, {name}! Welcome to the Bots Framework." )
     return "greeting sent successfully"
+
+# Give the bot the tool so it can call it
+my_bot.add_tools(greet)
 
 # Run the bot
 if __name__ == "__main__":

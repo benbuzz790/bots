@@ -283,7 +283,7 @@ class TestCLILoadCallbacksRegression:
         4. Tool execution and streaming don't work properly in the CLI
         """
         # Create and save a bot
-        bot = AnthropicBot(model_engine=Engines.CLAUDE45_SONNET)
+        bot = AnthropicBot(model_engine=Engines.CLAUDE46_SONNET)
         bot_file = tmp_path / "test_bot.bot"
         bot.save(str(bot_file))
 
@@ -311,7 +311,7 @@ class TestCLILoadCallbacksRegression:
         Test that CLI startup with a bot file doesn't attach proper callbacks.
         """
         # Create and save a bot
-        bot = AnthropicBot(model_engine=Engines.CLAUDE45_SONNET)
+        bot = AnthropicBot(model_engine=Engines.CLAUDE46_SONNET)
         bot_file = tmp_path / "startup_bot.bot"
         bot.save(str(bot_file))
 

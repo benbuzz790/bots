@@ -188,7 +188,7 @@ class TestGPTBot(unittest.TestCase):
                 value
         """
         self.assertIsInstance(self.bot, ChatGPT_Bot)
-        self.assertEqual(self.bot.model_engine, Engines.GPT4)
+        self.assertEqual(self.bot.model_engine, Engines.GPT41)
         self.assertEqual(self.bot.max_tokens, 4096)
         self.assertEqual(self.bot.temperature, 0.3)
         self.assertEqual(self.bot.name, "bot")
@@ -207,14 +207,14 @@ class TestGPTBot(unittest.TestCase):
             AssertionError: If any custom parameter doesn't match its set value
         """
         custom_bot = ChatGPT_Bot(
-            model_engine=Engines.GPT4,
+            model_engine=Engines.GPT4O_MINI,
             max_tokens=2000,
             temperature=0.5,
             name="CustomGPT",
             role="assistant",
             role_description="a helpful AI assistant",
         )
-        self.assertEqual(custom_bot.model_engine, Engines.GPT4)
+        self.assertEqual(custom_bot.model_engine, Engines.GPT4O_MINI)
         self.assertEqual(custom_bot.max_tokens, 2000)
         self.assertEqual(custom_bot.temperature, 0.5)
         self.assertEqual(custom_bot.name, "CustomGPT")

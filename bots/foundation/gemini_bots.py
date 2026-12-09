@@ -11,9 +11,11 @@ Key Components:
     - GeminiBot: Main bot implementation for Gemini models
 """
 
+import base64
 import json
 import os
 import time
+import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from google import genai
@@ -60,6 +62,47 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# Maximum tool-call rounds handled inside one GeminiMailbox.process_response call.
+MAX_TOOL_ROUNDS = 10
+
+
+def _function_call_part(call: Dict[str, Any]) -> Dict[str, Any]:
+    """Build a Gemini functionCall part from a stored tool call."""
+    function_call: Dict[str, Any] = {"name": call.get("name"), "args": call.get("args") or {}}
+    if call.get("id"):
+        function_call["id"] = call["id"]
+    part: Dict[str, Any] = {"functionCall": function_call}
+    if call.get("thought_signature"):
+        # Stored base64-encoded so the conversation stays JSON-serializable
+        part["thoughtSignature"] = base64.b64decode(call["thought_signature"])
+    return part
+
+
+def _tool_result_record(request: Dict[str, Any], output: Dict[str, Any]) -> Dict[str, Any]:
+    """Build a stored tool result: the Gemini functionResponse plus the keys base nodes require."""
+    function_response: Dict[str, Any] = {"name": request.get("name", "unknown"), "response": output}
+    if request.get("id"):
+        function_response["id"] = request["id"]
+    return {
+        "role": "tool",
+        # Gemini often sends calls without IDs. Fall back to the local ID that
+        # generate_request_schema gives each such call, so two calls with the same
+        # name and output still get distinct records: ConversationNode merges
+        # results with identical content, which would drop one functionResponse.
+        "tool_call_id": request.get("id") or request.get("local_id") or "unknown",
+        "content": json.dumps(output, default=str),
+        "functionResponse": function_response,
+    }
+
+
+def _response_text(response: Any) -> str:
+    """Join the text parts of the first candidate, ignoring function-call parts."""
+    try:
+        parts = response.candidates[0].content.parts or []
+    except Exception:
+        return ""
+    return "".join(p.text for p in parts if getattr(p, "text", None) and not getattr(p, "thought", False))
+
 
 class GeminiNode(ConversationNode):
     """
@@ -85,11 +128,25 @@ class GeminiNode(ConversationNode):
                 if n.content:
                     messages.append({"role": "user", "parts": [{"text": n.content}]})
             elif n.role == "assistant":
-                if n.content:
-                    messages.append(
-                        {"role": "model", "parts": [{"text": n.content}]}  # Gemini uses "model" instead of "assistant"
-                    )
+                # Gemini uses "model" instead of "assistant"
+                parts: List[Dict[str, Any]] = []
+                # "~" is the placeholder for a tool-call-only turn; don't send it as text
+                if n.content and not (n.tool_calls and n.content == "~"):
+                    parts.append({"text": n.content})
+                for call in n.tool_calls:
+                    parts.append(_function_call_part(call))
+                if parts:
+                    messages.append({"role": "model", "parts": parts})
+                # Tool results answer this turn's calls; Gemini expects them in a user turn
+                result_parts = [
+                    {"functionResponse": r["functionResponse"]}
+                    for r in n.tool_results
+                    if isinstance(r, dict) and "functionResponse" in r
+                ]
+                if result_parts:
+                    messages.append({"role": "user", "parts": result_parts})
             elif n.role == "function":
+                # Legacy format (older saved bots): one node per function response
                 # Parse the function response and add as structured part
                 try:
                     func_data = json.loads(n.content)
@@ -169,12 +226,20 @@ class GeminiToolHandler(ToolHandler):
                 parts = cand.content.parts if hasattr(cand.content, "parts") else []
                 for part in parts:
                     if hasattr(part, "function_call") and part.function_call:
-                        calls.append(
-                            {
-                                "name": part.function_call.name,
-                                "args": part.function_call.args,
-                            }
-                        )
+                        call: Dict[str, Any] = {
+                            "name": part.function_call.name,
+                            "args": dict(part.function_call.args or {}),
+                        }
+                        if getattr(part.function_call, "id", None):
+                            call["id"] = part.function_call.id
+                        else:
+                            # Only for our bookkeeping (see _tool_result_record); never sent
+                            # to Gemini, since _function_call_part only copies a real "id".
+                            call["local_id"] = f"local_{uuid.uuid4().hex}"
+                        signature = getattr(part, "thought_signature", None)
+                        if signature:
+                            call["thought_signature"] = base64.b64encode(signature).decode("ascii")
+                        calls.append(call)
         except Exception:
             pass
         return calls
@@ -207,14 +272,11 @@ class GeminiToolHandler(ToolHandler):
             tool_output_kwargs (Dict[str, Any]): The tool execution output parameters.
 
         Returns:
-            Dict[str, Any]: A formatted response schema with role, JSON-serialized content,
-                and tool call ID for Gemini compatibility.
+            Dict[str, Any]: A functionResponse record, stored on the assistant node and
+                sent back to Gemini as a functionResponse part.
         """
-        return {
-            "role": "tool",
-            "content": json.dumps(tool_output_kwargs),
-            "tool_call_id": request.get("id", "unknown"),
-        }
+        output = tool_output_kwargs if isinstance(tool_output_kwargs, dict) else {"result": str(tool_output_kwargs)}
+        return _tool_result_record(request, output)
 
     def generate_error_schema(self, request_schema: Optional[Dict[str, Any]], error_msg: str) -> Dict[str, Any]:
         """Generate an error response schema for tool calls.
@@ -228,14 +290,9 @@ class GeminiToolHandler(ToolHandler):
             error_msg: The error message to include in the response content.
 
         Returns:
-            Dict[str, Any]: A dictionary with 'role' set to 'tool', 'content' containing
-                the error message, and 'tool_call_id' from the request or 'unknown'.
+            Dict[str, Any]: A functionResponse record carrying the error message.
         """
-        return {
-            "role": "tool",
-            "content": error_msg,
-            "tool_call_id": (request_schema.get("id") if request_schema else "unknown"),
-        }
+        return _tool_result_record(request_schema or {}, {"error": error_msg})
 
 
 class GeminiMailbox(Mailbox):
@@ -246,10 +303,20 @@ class GeminiMailbox(Mailbox):
     def __init__(self, api_key: Optional[str] = None):
         super().__init__()
         self.api_key = api_key or os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-        if not self.api_key:
+        # Without a key, defer the client to the first send: copies (branch_self, subagent)
+        # and Bot.load build the mailbox before the bot's own api_key is set, like the
+        # Anthropic mailbox, which also reads bot.api_key at send time.
+        self.client = genai.Client(api_key=self.api_key) if self.api_key else None
+
+    def _ensure_client(self, bot: Bot) -> None:
+        """Create the client on first use, from this mailbox's key, the bot's, or the environment."""
+        if self.client is not None:
+            return
+        api_key = self.api_key or getattr(bot, "api_key", None) or os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+        if not api_key:
             raise ValueError("Google Gemini API key not provided.")
-        # Pass api_key directly to Client constructor instead of using configure
-        self.client = genai.Client(api_key=self.api_key)
+        self.api_key = api_key
+        self.client = genai.Client(api_key=api_key)
 
     def send_message(self, bot: Bot) -> Any:
         """Send a message to the Gemini API with metrics tracking.
@@ -260,6 +327,7 @@ class GeminiMailbox(Mailbox):
         Returns:
             The API response object from Gemini
         """
+        self._ensure_client(bot)
         messages = bot.conversation._build_messages()
         tools = bot.tool_handler.tools if bot.tool_handler else None
         tool_decls = []
@@ -269,7 +337,11 @@ class GeminiMailbox(Mailbox):
                     tool_decls.append(t["function"])
                 else:
                     tool_decls.append(t)
-        config = types.GenerateContentConfig()
+        config = types.GenerateContentConfig(
+            system_instruction=bot.system_message or None,
+            max_output_tokens=bot.max_tokens,
+            temperature=bot.temperature,
+        )
         if tool_decls:
             config.tools = [types.Tool(function_declarations=tool_decls)]
 
@@ -337,51 +409,46 @@ class GeminiMailbox(Mailbox):
             raise
 
     def process_response(self, response: Any, bot: Bot, _recursion_depth: int = 0) -> Tuple[str, str, Dict[str, Any]]:
-        # If there is a function call, handle it recursively
-        # Recursion protection
-        """Processes a response from the bot, handling function calls recursively with depth protection.
+        """Process a Gemini response, running tool-call rounds until a text reply.
+
+        Each tool round goes through the base ToolHandler, so tools run exactly once,
+        receive ``_bot``, and trigger callbacks and metrics. Each round is stored as an
+        assistant node holding its function calls and results, so the next request
+        carries the functionCall turn before its functionResponse.
+
+        After MAX_TOOL_ROUNDS rounds the loop stops and leaves the last response's
+        requests on the handler, so Bot._cvsn_respond runs them once.
 
         Args:
             response (Any): The response object to process.
             bot (Bot): The bot instance containing the tool handler.
-            _recursion_depth (int): Current recursion depth for protection against infinite loops.
+            _recursion_depth (int): Kept for backward compatibility; counts as rounds already used.
 
         Returns:
-            Tuple[str, str, Dict[str, Any]]: A tuple containing the processed message content,
-                role identifier, and additional metadata dictionary.
+            Tuple[str, str, Dict[str, Any]]: The final text, the role, and a metadata dictionary.
         """
-        if _recursion_depth >= 10:
-            return ("Maximum tool call recursion depth reached", "assistant", {})
         handler = bot.tool_handler
-        requests = handler.generate_request_schema(response)
-        if not requests:
-            # Return the first candidate's text as the response
-            text = getattr(response, "text", None)
-            if not text:
-                # Try to get from parts
-                try:
-                    text = response.candidates[0].content.parts[0].text
-                except Exception:
-                    text = "~"
-            return (text, "assistant", {})
-        # There is at least one tool call
-        for req in requests:
-            tool_name, tool_args = handler.tool_name_and_input(req)
-            if tool_name in handler.function_map:
-                tool_func = handler.function_map[tool_name]
-                try:
-                    result = tool_func(**tool_args)
-                except Exception as e:
-                    result = str(e)
-            else:
-                result = f"Tool {tool_name} not found."
-            # Add tool result to conversation in proper functionResponse format
-            function_response_data = {
-                "functionResponse": {"name": tool_name, "response": result if isinstance(result, dict) else {"result": result}}
-            }
-            bot.conversation = bot.conversation._add_reply(role="function", content=json.dumps(function_response_data))
-        # Recursively send the updated conversation
-        return self.process_response(self.send_message(bot), bot, _recursion_depth + 1)
+        rounds = _recursion_depth
+        while True:
+            requests = handler.extract_requests(response)
+            text = _response_text(response)
+            if not requests or rounds >= MAX_TOOL_ROUNDS:
+                return (text or "~", "assistant", {})
+            bot.conversation = bot.conversation._add_reply(role="assistant", content=text or "~")
+            # Results belong on the node that holds these calls. A tool such as branch_self
+            # can move bot.conversation while it runs (and leave it moved if interrupted).
+            calling_node = bot.conversation
+            calling_node._add_tool_calls(requests)
+            try:
+                results = handler.exec_requests()
+            except KeyboardInterrupt:
+                # Keep finished and cancelled results on the calling node, then let Ctrl+C through.
+                calling_node._add_tool_results(handler.results)
+                raise
+            calling_node._add_tool_results(results)
+            handler.clear()
+            response = self.send_message(bot)
+            rounds += 1
 
 
 class GeminiBot(Bot):

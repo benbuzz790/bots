@@ -262,58 +262,72 @@ def patch_edit(file_path: str, patch_content: str):
         except (ValueError, IndexError) as e:
             return f"Error parsing hunk header: {str(e)}\nHeader: {header}"
 
-        # Parse hunk into components
-        context_before: list[str] = []
-        context_after: list[str] = []
-        removals: list[str] = []
-        additions: list[str] = []
-
+        # Parse hunk into ordered operations: (" ", line) context, ("-", line) removal, ("+", line) addition.
+        # Trailing empty lines are hunk separators; an empty line inside the hunk is a blank context line
+        # (textwrap.dedent turns a " " context line into "").
+        while hunk_lines and not hunk_lines[-1].strip():
+            hunk_lines.pop()
+        ops: list[tuple[str, str]] = []
         for line in hunk_lines:
-            if not line:
+            if line.startswith("\\"):  # "\ No newline at end of file"
                 continue
-            if not (line.startswith("+") or line.startswith("-")):
-                if not removals and not additions:
-                    context_before.append(line[1:] if line.startswith(" ") else line)  # Remove space character if present
-                else:
-                    context_after.append(line[1:] if line.startswith(" ") else line)  # Remove space character if present
+            if line.startswith("+"):
+                ops.append(("+", line[1:]))
             elif line.startswith("-"):
-                removals.append(line[1:])
-            elif line.startswith("+"):
-                additions.append(line[1:])
+                ops.append(("-", line[1:]))
+            else:
+                ops.append((" ", line[1:] if line.startswith(" ") else line))
 
-        if not removals and not additions:
+        if not any(tag != " " for tag, _ in ops):
             hunk_start = hunk_lines[0][:20] if hunk_lines else "empty hunk"
             return f"Error: No additions or removals found in hunk starting with {hunk_start}"
 
+        additions = [text for tag, text in ops if tag == "+"]
+        removal_count = sum(1 for tag, _ in ops if tag == "-")
+        context_before, old_rest = _split_hunk_ops(ops)
+
         # Handle new file creation - must come before hierarchy check
-        # Debug: Let's be very explicit about the conditions
         file_is_empty = len(current_lines) == 0
         patch_starts_at_zero = old_start == 0
-        no_context = len(context_before) == 0
-        no_removals = len(removals) == 0
-
-        if file_is_empty and patch_starts_at_zero and no_context and no_removals:
+        if file_is_empty and patch_starts_at_zero and not context_before and not old_rest:
             current_lines.extend(additions)
             changes_made.append("Applied changes to new file")
             continue
 
-        # Apply new matching hierarchy
-        match_result = _find_match_with_hierarchy(current_lines, old_start + line_offset, context_before, removals, additions)
+        # Match the whole old side first. If that fails, fall back to the older, looser
+        # readings of the hunk: without trailing context, then without empty context lines
+        # (both used to be ignored).
+        expected = old_start + line_offset
+        match_result = None
+        for variant in _hunk_op_variants(ops):
+            context_before, old_rest = _split_hunk_ops(variant)
+            result = _find_match_with_hierarchy(current_lines, expected, context_before, old_rest, additions)
+            if match_result is None or result["found"]:
+                match_result = result
+                ops = variant
+            if result["found"]:
+                break
 
         if not match_result["found"]:
             return match_result["error"]
 
-        # Apply the changes
+        # Apply the operations in order at the matched position, keeping the file's own
+        # version of each context line.
         match_line = match_result["line"]
-        indented_additions = match_result["additions"]
-        pos = match_line + len(context_before)
+        indented_additions = iter(match_result["additions"] or [])
+        new_block = []
+        file_index = match_line
+        for tag, _ in ops:
+            if tag == " ":
+                new_block.append(current_lines[file_index])
+                file_index += 1
+            elif tag == "-":
+                file_index += 1
+            else:
+                new_block.append(next(indented_additions))
+        current_lines[match_line:file_index] = new_block
 
-        if removals:
-            current_lines[pos : pos + len(removals)] = indented_additions
-        else:
-            current_lines[pos:pos] = indented_additions
-
-        line_offset += len(additions) - len(removals)
+        line_offset += len(additions) - removal_count
         changes_made.append(match_result["message"])
 
     if changes_made:
@@ -327,6 +341,31 @@ def patch_edit(file_path: str, patch_content: str):
         return "Successfully applied patches:\n" + "\n".join(changes_made)
 
     return "No changes were applied"
+
+
+def _split_hunk_ops(ops):
+    """Split hunk operations into (leading context, rest of the old side).
+
+    The leading context locates the hunk; the rest of the old side (removals plus any
+    interior and trailing context, in order) must follow it in the file.
+    """
+    first_change = next((i for i, (tag, _) in enumerate(ops) if tag != " "), len(ops))
+    context_before = [text for _, text in ops[:first_change]]
+    old_rest = [text for tag, text in ops[first_change:] if tag != "+"]
+    return context_before, old_rest
+
+
+def _hunk_op_variants(ops):
+    """Yield the hunk's operations from strictest to loosest reading, without repeats."""
+    last_change = max(i for i, (tag, _) in enumerate(ops) if tag != " ")
+    no_trailing = ops[: last_change + 1]
+    no_blank = [op for op in ops if op[0] != " " or op[1].strip()]
+    no_blank_no_trailing = [op for op in no_trailing if op[0] != " " or op[1].strip()]
+    seen = []
+    for variant in (ops, no_trailing, no_blank, no_blank_no_trailing):
+        if variant not in seen:
+            seen.append(variant)
+            yield variant
 
 
 def _find_match_with_hierarchy(current_lines, expected_line, context_before, removals, additions):
@@ -358,7 +397,7 @@ def _find_match_with_hierarchy(current_lines, expected_line, context_before, rem
         }
 
     # Step 2: Check exact match ignoring line numbers (context + indentation match anywhere)
-    exact_match_line = _find_exact_match_anywhere(current_lines, context_before, removals)
+    exact_match_line = _find_exact_match_anywhere(current_lines, context_before, removals, near=expected_line)
     if exact_match_line is not None:
         return {
             "found": True,
@@ -392,7 +431,7 @@ def _find_match_with_hierarchy(current_lines, expected_line, context_before, rem
         }
 
     # Step 4: Check match anywhere ignoring whitespace
-    whitespace_match_line = _find_whitespace_match_anywhere(current_lines, context_before, removals)
+    whitespace_match_line = _find_whitespace_match_anywhere(current_lines, context_before, removals, near=expected_line)
     if whitespace_match_line is not None:
         if not context_before:
             return {
@@ -507,23 +546,31 @@ def _check_exact_match_at_position(current_lines, line_pos, context_before, remo
     return True
 
 
-def _find_exact_match_anywhere(current_lines, context_before, removals):
-    """Find exact match anywhere in the file, ignoring line numbers."""
+def _find_exact_match_anywhere(current_lines, context_before, removals, near=None):
+    """Find exact match anywhere in the file, ignoring line numbers.
+
+    With several matches, return the one closest to ``near`` (the hunk's stated line);
+    without ``near``, the first.
+    """
     if not context_before and not removals:
         return None
 
     search_lines = context_before + removals
+    matches = [
+        i
+        for i in range(len(current_lines) - len(search_lines) + 1)
+        if all(current_lines[i + j] == search_line for j, search_line in enumerate(search_lines))
+    ]
+    return _closest(matches, near)
 
-    for i in range(len(current_lines) - len(search_lines) + 1):
-        match = True
-        for j, search_line in enumerate(search_lines):
-            if current_lines[i + j] != search_line:
-                match = False
-                break
-        if match:
-            return i
 
-    return None
+def _closest(matches, near):
+    """Pick the match closest to ``near`` (first on ties), or the first if ``near`` is None."""
+    if not matches:
+        return None
+    if near is None:
+        return matches[0]
+    return min(matches, key=lambda i: abs(i - near))
 
 
 def _check_whitespace_match_at_position(current_lines, line_pos, context_before, removals):
@@ -548,23 +595,18 @@ def _check_whitespace_match_at_position(current_lines, line_pos, context_before,
     return True
 
 
-def _find_whitespace_match_anywhere(current_lines, context_before, removals):
-    """Find whitespace-ignoring match anywhere in the file."""
+def _find_whitespace_match_anywhere(current_lines, context_before, removals, near=None):
+    """Find whitespace-ignoring match anywhere in the file, closest to ``near`` if given."""
     if not context_before and not removals:
         return None
 
     search_lines = context_before + removals
-
-    for i in range(len(current_lines) - len(search_lines) + 1):
-        match = True
-        for j, search_line in enumerate(search_lines):
-            if current_lines[i + j].strip() != search_line.strip():
-                match = False
-                break
-        if match:
-            return i
-
-    return None
+    matches = [
+        i
+        for i in range(len(current_lines) - len(search_lines) + 1)
+        if all(current_lines[i + j].strip() == search_line.strip() for j, search_line in enumerate(search_lines))
+    ]
+    return _closest(matches, near)
 
 
 def _adjust_additions_to_context(current_lines, match_line, context_before, additions):

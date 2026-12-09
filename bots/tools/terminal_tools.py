@@ -148,6 +148,7 @@ class BOMRemover:
         except Exception:
             logger.exception("Unexpected error removing BOMs from directory %s", directory)
             raise
+        return bom_count
 
     @staticmethod
     def remove_bom_from_pattern(pattern: str) -> int:
@@ -171,6 +172,7 @@ class BOMRemover:
         except Exception:
             logger.exception("Unexpected error removing BOMs from pattern %s", pattern)
             raise
+        return bom_count
 
 
 @log_errors
@@ -265,7 +267,10 @@ class PowerShellSession:
                 "$WarningPreference='SilentlyContinue'",
                 "$ErrorActionPreference='Stop'",
                 "function prompt { '' }",
-                "$PSDefaultParameterValues['*:Encoding']='utf8NoBOM'",
+                # 'utf8NoBOM' only exists in PowerShell 6+; Windows PowerShell 5.1 rejects it, so there use
+                # 'utf8' (writes a BOM, which _post_execution_bom_cleanup strips afterwards)
+                "if ($PSVersionTable.PSVersion.Major -ge 6) { $PSDefaultParameterValues['*:Encoding']='utf8NoBOM' } "
+                "else { $PSDefaultParameterValues['*:Encoding']='utf8' }",
                 "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8",
                 "[Console]::InputEncoding=[System.Text.Encoding]::UTF8",
                 "$OutputEncoding=[System.Text.Encoding]::UTF8",
@@ -434,7 +439,8 @@ class PowerShellSession:
                 bom_count += self._bom_remover.remove_bom_from_pattern(os.path.join(current_dir, "*.txt"))
                 bom_count += self._bom_remover.remove_bom_from_pattern(os.path.join(current_dir, "*.log"))
         except Exception:
-            pass  # if bom_count > 0:        return bom_count
+            pass
+        return bom_count
 
     def execute(self, code: str, timeout: float = 60) -> str:
         """
@@ -562,7 +568,7 @@ class PowerShellSession:
                 except Exception:
                     break
             dir_command = f"(Get-Location).Path; Write-Output '{delimiter}'"
-            self._process.stdin.write(dir_command + "\n")
+            self._process.stdin.write((dir_command + "\n").encode("utf-8"))
             self._process.stdin.flush()
             start_time = time.time()
             result_lines = []

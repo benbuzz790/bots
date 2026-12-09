@@ -46,7 +46,7 @@ def test_tool_display_with_parameters():
         return f"Processed: {text} with {number}"
 
     # Create bot and add tool
-    bot = AnthropicBot(model_engine=Engines.CLAUDE45_SONNET, max_tokens=100)
+    bot = AnthropicBot(model_engine=Engines.CLAUDE46_SONNET, max_tokens=100)
     bot.add_tools(sample_tool)
 
     # Create CLI context and callbacks
@@ -137,7 +137,7 @@ def test_tool_display_real_bot_execution():
         return f"Echo: {message}"
 
     # Create bot with tool
-    bot = AnthropicBot(model_engine=Engines.CLAUDE45_SONNET, max_tokens=200)
+    bot = AnthropicBot(model_engine=Engines.CLAUDE46_SONNET, max_tokens=200)
     bot.add_tools(echo_tool)
 
     # Create CLI context

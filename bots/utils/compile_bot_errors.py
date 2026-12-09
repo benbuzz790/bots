@@ -26,9 +26,54 @@ def find_tool_results(content: str) -> list[str]:
               structure will be a complete JSON object containing at minimum
               a "type" field.
     """
-    pattern = '\\{\\s*"type":\\s*"tool_result"[^}]+\\}'
-    matches = re.finditer(pattern, content)
-    return [m.group() for m in matches]
+    found = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("type") == "tool_result":
+                found.append(node)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    try:
+        walk(json.loads(content))
+        return [json.dumps(d) for d in found]
+    except (json.JSONDecodeError, TypeError):
+        pass
+
+    # Fallback for non-JSON text: decode a balanced object at each "{"
+    decoder = json.JSONDecoder()
+    end_of_last = -1
+    for match in re.finditer(r"\{", content):
+        start = match.start()
+        if start < end_of_last:
+            continue  # inside an object already collected (dedupe nested)
+        try:
+            obj, end = decoder.raw_decode(content, start)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("type") == "tool_result":
+            found.append(obj)
+            end_of_last = end
+    return [json.dumps(d) for d in found]
+
+
+def _content_text(content) -> str:
+    """Return the text of a tool result's content (str, or a list of blocks)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and "text" in item:
+                parts.append(str(item["text"]))
+            else:
+                parts.append(str(item))
+        return "\n".join(parts)
+    return "" if content is None else str(content)
 
 
 def has_error_content(tool_result_str: str) -> bool:
@@ -46,10 +91,10 @@ def has_error_content(tool_result_str: str) -> bool:
     """
     try:
         tool_result = json.loads(tool_result_str)
-        content = tool_result.get("content", "").lower()
+        content = _content_text(tool_result.get("content", "")).lower()
         error_terms = ["error", "tool error", "exception", "failed"]
-        return any(term in content.lower() for term in error_terms)
-    except json.JSONDecodeError:
+        return any(term in content for term in error_terms)
+    except (json.JSONDecodeError, AttributeError):
         return False
 
 
@@ -81,7 +126,7 @@ def process_bot_file(file_path: str) -> list[str]:
             if has_error_content(result):
                 try:
                     parsed = json.loads(result)
-                    error_messages.append(parsed.get("content", ""))
+                    error_messages.append(_content_text(parsed.get("content", "")))
                 except json.JSONDecodeError:
                     continue
         return error_messages

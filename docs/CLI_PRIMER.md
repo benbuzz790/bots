@@ -35,12 +35,12 @@ You: Refactor this using composition instead.
 
 When the tree gets deep, two commands jump between the points that matter. `/lastfork` moves up to the nearest node that has more than one reply, and `/nextfork` searches downward to the next one. Forks are where you made a choice, so these let you hop between decision points instead of stepping one node at a time.
 
-`/label` turns a node into a named bookmark. Run it bare to list your labels, give it a name to bookmark the current node, and use `goto` to jump back:
+`/label` turns a node into a named bookmark. Run it bare to list your labels. Give it a new name to bookmark the current node; give it a name that already exists to jump back to that node:
 
 ```text
 /label                    # list all labels
 /label baseline           # bookmark the current node as "baseline"
-/label goto baseline      # jump back to it
+/label baseline           # later: "baseline" exists, so this jumps back to it
 ```
 
 Labels make branching explorations manageable: bookmark a hard-won state, try something risky, and return instantly if it doesn't work out.
@@ -69,13 +69,9 @@ The library's functional prompts are available without code through `/fp`, which
 
 ```text
 You: /fp
-System: Choose a functional prompt:
-  1. chain
-  2. branch
-  3. prompt_while
-  4. par_branch_while
+System: Available functional prompts:
   ...
-You: 4
+Select functional prompt (number or name): par_branch_while
 System: Enter prompts (one per line, blank line to finish):
   Create a Flask endpoint for users
   Create a Flask endpoint for products
@@ -100,20 +96,22 @@ You: Add input validation and error handling.
 You: /combine_leaves
 System: Choose a recombinator:
   1. concatenate
-  2. llm_merge
+  2. llm_judge
   3. llm_vote
-  4. llm_judge
-You: 2
+  4. llm_merge
+You: 4
 Bot: [a single review synthesized from all the branches]
 ```
 
 ## Saving, loading, and undoing
 
-`/save` writes the whole bot to a `.bot` file, including the entire conversation tree, every tool as source code, and the configuration; `/load` restores it. Loading drops you at the most recent node of the saved conversation. Give either a filename, or run it bare to be prompted.
+`/save` writes the whole bot to a `.bot` file, including the entire conversation tree, every tool as source code, and the configuration; `/load` restores it. Loading drops you at the most recent node of the saved conversation. Both commands prompt for the filename: `/save` asks for a name (`.bot` is added if missing), and `/load` lists the `.bot` files in the current directory and accepts a filename or a number from that list.
 
 ```text
-/save my_helper.bot
-/load my_helper.bot
+/save
+Save filename (without extension): my_helper
+/load
+Load filename (or number from list): 1
 ```
 
 For lighter-weight safety within a session, the CLI keeps a backup of the bot state. `/backup` takes a snapshot on demand, `/backup_info` reports what's stored, and `/restore` rolls back to it. `/undo` is a shorthand for `/restore`, handy right after a step you'd rather take back.
@@ -166,7 +164,7 @@ System: Enter prompts:
 # three independent reviews, each from the same loaded context
 
 You: /leaf            # browse the three reviews
-You: /label goto loaded
+You: /label loaded   # "loaded" exists, so this jumps back
 You: /combine_leaves
 System: Choose: llm_merge
 Bot: [one prioritized review combining all three perspectives]
@@ -184,7 +182,7 @@ Navigation:
 | `/left`, `/right` | Move between sibling branches |
 | `/root` | Jump to the start of the conversation |
 | `/lastfork`, `/nextfork` | Jump to the nearest branch point up or down |
-| `/label [name\|goto name]` | List, create, or jump to a bookmark |
+| `/label [name]` | List labels; create one, or jump to it if it exists |
 | `/leaf [n]` | List the endpoints, or jump to one |
 
 Working with the bot:
@@ -200,7 +198,7 @@ State and safety:
 
 | Command | Effect |
 | --- | --- |
-| `/save [file]`, `/load [file]` | Save or load the whole bot |
+| `/save`, `/load` | Save or load the whole bot (prompts for the file) |
 | `/backup`, `/restore`, `/backup_info`, `/undo` | In-session state snapshots |
 | `/auto_stash`, `/load_stash [id]` | Git stashing before each message |
 

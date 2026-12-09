@@ -121,10 +121,15 @@ def get_model_pricing(provider: str, model: str) -> dict:
     if model_info.get("provider") != provider:
         raise ValueError(f"Model {model} belongs to provider {model_info.get('provider')}, not {provider}")
 
-    return {
+    pricing = {
         "input": model_info.get("cost_input", 0.0),
         "output": model_info.get("cost_output", 0.0),
     }
+    if model_info.get("long_context_threshold"):
+        pricing["long_context_threshold"] = model_info["long_context_threshold"]
+        pricing["input_long"] = model_info.get("cost_input_long", pricing["input"])
+        pricing["output_long"] = model_info.get("cost_output_long", pricing["output"])
+    return pricing
 
 
 def calculate_cost(
@@ -211,23 +216,35 @@ def calculate_cost(
         logger.error(f"Error getting pricing: {e}")
         raise
 
+    # Tiered models bill the whole call at higher rates once the prompt is larger than
+    # the threshold. The threshold is about prompt size, so the prompt counts uncached
+    # input plus cache reads and cache writes.
+    threshold = pricing.get("long_context_threshold")
+    prompt_tokens = input_tokens + cache_read_tokens + cache_creation_tokens
+    if threshold and prompt_tokens > threshold:
+        input_rate, output_rate = pricing["input_long"], pricing["output_long"]
+    else:
+        input_rate, output_rate = pricing["input"], pricing["output"]
+
     # Calculate base costs (per 1M tokens, convert to actual cost)
-    input_cost = (input_tokens / 1_000_000) * pricing["input"]
-    output_cost = (output_tokens / 1_000_000) * pricing["output"]
+    input_cost = (input_tokens / 1_000_000) * input_rate
+    output_cost = (output_tokens / 1_000_000) * output_rate
 
     # Add cache costs if applicable
     cache_cost = 0.0
     if cache_creation_tokens > 0 or cache_read_tokens > 0:
         discounts = get_provider_discounts(provider)
+        # cache_discount is the fraction SAVED on cached reads (0.90 = pay 10% of input)
         cache_discount = discounts.get("cache_discount", 0.9)  # Default 90% discount
+        cache_creation_premium = discounts.get("cache_creation_premium", 1.0)
 
         if cache_creation_tokens > 0:
-            # Cache creation costs same as regular input
-            cache_cost += (cache_creation_tokens / 1_000_000) * pricing["input"]
+            # Cache writes cost input price times the provider's premium (1.0 if none)
+            cache_cost += (cache_creation_tokens / 1_000_000) * input_rate * cache_creation_premium
 
         if cache_read_tokens > 0:
-            # Cache reads get discount
-            cache_cost += (cache_read_tokens / 1_000_000) * pricing["input"] * cache_discount
+            # Cache reads pay only the part of the input price that isn't discounted
+            cache_cost += (cache_read_tokens / 1_000_000) * input_rate * (1 - cache_discount)
 
     # Apply batch discount if applicable
     total_cost = input_cost + output_cost + cache_cost
