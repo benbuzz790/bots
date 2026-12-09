@@ -29,7 +29,7 @@ def title_not_empty(title: str, content: str) -> tuple[bool, str]:
     return True, ""
 ```
 
-- A contract gets the arguments after `@toolify` has converted them to the hinted types.
+- A contract gets the arguments after `@toolify` has converted them to the hinted types. Conversion is not always possible. For a parameter hinted with several types, such as `int | float`, the string `"5"` stays a string. A contract that assumes a number then raises, and the tool does not run. Check the type in the contract, or hint the parameter with one type.
 - A contract can read state. It must not change state.
 - A contract can raise an exception. That also stops the tool.
 

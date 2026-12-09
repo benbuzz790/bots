@@ -166,7 +166,14 @@ last = metrics.get_and_clear_last_metrics()
 # {'input_tokens': ..., 'output_tokens': ..., 'cached_tokens': ..., 'cost': ..., 'duration': ...}
 ```
 
-The metrics for an API call are recorded before `on_api_call_complete` runs, so a callback can read them there. `get_and_clear_last_metrics()` resets the values, and the values are shared by all bots in the process. See [COST_TRACKING.md](COST_TRACKING.md) and [Per-Bot Tracking](../observability_per_bot_tracking.md).
+The metrics for an API call are recorded before `on_api_call_complete` runs, so a callback can read them there. `get_and_clear_last_metrics()` resets the values, and the values are shared by all bots in the process.
+
+That one shared slot limits every example in this guide that calls `get_and_clear_last_metrics()`:
+
+- **One consumer only.** The read clears the slot. If a callback reads it, a later reader gets zeros. The CLI is such a reader: with one of these callbacks attached, the CLI's own metrics display has nothing to show.
+- **One bot at a time.** With bots running concurrently, another bot can record between this bot's API call and its callback. The callback then reports the other bot's tokens and cost, or zeros if another callback has already cleared the slot.
+
+Use these examples for a single bot with a single consumer. Reliable figures per call for concurrent bots need a recording path of their own, which the framework does not have yet. See [COST_TRACKING.md](COST_TRACKING.md) and [Per-Bot Tracking](../observability_per_bot_tracking.md).
 
 ### Errors in Callbacks
 
@@ -178,7 +185,7 @@ Callbacks are not written to `.bot` files. A loaded bot has `callbacks=None`; as
 
 Copies made with `bot * n` or `copy.deepcopy(bot)` share the original bot's callbacks object.
 
-The parallel flows (`fp.par_branch`, `fp.par_branch_while`, `fp.par_dispatch`) run each branch on a bot that they load from a temporary save file. Those branch bots have no callbacks, so **callbacks are not called inside parallel branches**. The sequential flows (`fp.branch`, `fp.chain`, `fp.prompt_while`, ...) use the bot itself, and callbacks work there.
+The parallel branch flows (`fp.par_branch`, `fp.par_branch_while`) run each branch on a bot that they load from a temporary save file. Those branch bots have no callbacks, so **callbacks are not called inside parallel branches**. `fp.par_dispatch` is different: it passes your original bots to the function you give it, so their callbacks run. The sequential flows (`fp.branch`, `fp.chain`, `fp.prompt_while`, ...) use the bot itself, and callbacks work there.
 
 ---
 
@@ -322,7 +329,8 @@ class MetricsCallbacks(BotCallbacks):
         })
 
     def on_api_call_complete(self, metadata=None):
-        # Cost and tokens come from the metrics module, not from metadata
+        # Cost and tokens come from the metrics module, not from metadata.
+        # Single bot, single consumer only: see "The metadata" section above.
         last = metrics.get_and_clear_last_metrics()
         requests.post(self.metrics_endpoint, json={
             'event': 'api_cost',
@@ -365,7 +373,23 @@ class CompositeCallbacks(BotCallbacks):
             except Exception as e:
                 print(f"Callback error: {e}")
 
-    # ... implement the other methods in the same way
+    def on_respond_error(self, error, metadata=None):
+        for cb in self.callbacks:
+            try:
+                cb.on_respond_error(error, metadata)
+            except Exception as e:
+                print(f"Callback error: {e}")
+
+    def on_api_call_complete(self, metadata=None):
+        for cb in self.callbacks:
+            try:
+                cb.on_api_call_complete(metadata)
+            except Exception as e:
+                print(f"Callback error: {e}")
+
+    # A method that is not forwarded here is inherited from BotCallbacks and does
+    # nothing, so forward every event that one of the combined callbacks handles
+    # (the tool events too, in the same way).
 
 # Use it
 from bots.observability.callbacks import ProgressCallbacks, OpenTelemetryCallbacks
@@ -436,7 +460,7 @@ responses, nodes = fp.chain(bot, [
 
 ### 3. Parallel Operations
 
-Callbacks are **not** called inside the parallel flows. `par_branch`, `par_branch_while` and `par_dispatch` run each branch on a bot loaded from a temporary save file, and saved bots carry no callbacks:
+Callbacks are **not** called inside the parallel branch flows. `par_branch` and `par_branch_while` run each branch on a bot loaded from a temporary save file, and saved bots carry no callbacks. (`par_dispatch` uses the bots you pass in, so their callbacks do run.)
 
 ```python
 from bots import AnthropicBot

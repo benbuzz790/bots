@@ -8,7 +8,7 @@ A CLI command is a handler method with this signature:
 def command(self, bot: Bot, context: CLIContext, args: List[str]) -> str | dict | tuple
 ```
 
-A handler returns its output. It does not print it. `BotSession._handle_command` (in `bots/dev/bot_session.py`) turns the return value into one string, and the CLI prints that string as system text. This keeps the handlers usable from a session that has no terminal.
+A handler returns its output. It does not print it. The navigation handlers are an exception: `/lastfork`, `/nextfork` and the other commands that move through the tree print the content of the node they arrive at, and return only a status line. `BotSession._handle_command` (in `bots/dev/bot_session.py`) turns the return value into one string, and the CLI prints that string as system text. This keeps the handlers usable from a session that has no terminal.
 
 The handler classes are in `bots/dev/cli.py`.
 

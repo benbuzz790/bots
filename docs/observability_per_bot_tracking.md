@@ -6,6 +6,8 @@
 
 **This is opt-in.** The totals are kept per `bot_id`, and a recording counts toward a bot only when `bot_id` is passed to the `record_*` function. The built-in bot classes (`AnthropicBot`, `ChatGPT_Bot`, `GeminiBot`) record their API calls **without** a `bot_id`. Their usage appears in the global totals (`get_total_tokens`, `get_total_cost`) only. To get per-bot numbers, your own code must call the `record_*` functions with a `bot_id`, as the examples below show.
 
+**This double-counts the global totals.** Every recording adds to the global totals, with or without a `bot_id`. If a built-in bot records a call and your code then records the same usage again with a `bot_id`, the per-bot total is correct but the global token and cost totals contain that call twice. With this pattern, read the per-bot totals and do not use `get_total_tokens()` or `get_total_cost()`.
+
 ## Problem Statement
 
 When several bots run concurrently, the global metrics cannot tell them apart. `get_and_clear_last_metrics()` returns the most recent recording in the process, whichever bot made it, and then clears it for every bot.
@@ -493,6 +495,12 @@ global_cost = metrics.get_total_cost(0.0)   # All costs (including bot_1)
 ```python
 metrics.record_cost(0.015, "anthropic", "claude-sonnet-4-6", bot_id="my_bot")
 ```
+
+### Issue: Global totals are about twice what you expect
+
+**Cause**: A built-in bot recorded each call, and your code recorded the same usage again with a `bot_id`. Both recordings count toward the global totals.
+
+**Solution**: Use the per-bot totals. The global totals are correct only for usage that is recorded once.
 
 ### Issue: Metrics from multiple bots mixed together
 

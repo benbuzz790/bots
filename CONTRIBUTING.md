@@ -62,11 +62,13 @@ make clean        # Remove temporary files
 
 ### Running tests
 
-`make test` runs everything, including the tests that call real provider APIs. Those need API keys and cost a little money. Most of the time you want the tests that need neither:
+`make test` runs everything, including the tests that call real provider APIs. Those need API keys and cost a little money. Most of the time you want the tests without the `api` and `installation` markers:
 
 ```bash
 pytest tests -m "not api and not installation"
 ```
+
+This selection is not fully offline. Two tests that call the Anthropic API have no `api` marker: `tests/unit/test_model_validation.py::TestModelAvailability` and `tests/integration/test_prompt_naming_fixed.py`. They skip themselves, or fall back, when `ANTHROPIC_API_KEY` is not set. Unset the key if you want to be sure that nothing is billed.
 
 Other useful selections:
 
@@ -119,8 +121,8 @@ All changes to the `main` branch must go through a pull request (PR) process wit
 
 5. **Create Pull Request on GitHub** - Fill out the PR template
 6. **Wait for automated checks:**
-   - **Fast Checks** (linting and the unit tests that need no network) must pass. This is the only check that blocks a merge.
-   - **PR Checks** run the full suite with coverage (threshold 50%), black, isort, flake8, and a Bandit security scan. They do not block a merge, but a failure there needs an explanation.
+   - **Fast Checks** must pass. This is the only check that blocks a merge, and only its unit-test step can fail it. Its black, isort and flake8 steps report warnings and do not fail the job.
+   - **PR Checks** run the full suite with coverage (threshold 50%), black, isort, flake8, and a Bandit security scan. They do not block a merge, but a failure there needs an explanation. The test and coverage steps run only if the repository has an `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` secret. Without one, those steps are skipped and the job still passes, so check the step list before you rely on a green result.
    - CodeRabbit AI will review your code
 7. **Address feedback:**
    - Fix any failing checks

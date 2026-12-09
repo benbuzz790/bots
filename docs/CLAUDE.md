@@ -32,6 +32,8 @@ python -m bots.dev.remove_boms
 python -m pytest tests -m "not api and not installation"
 ```
 
+This selection can still call the Anthropic API if `ANTHROPIC_API_KEY` is set: `tests/unit/test_model_validation.py::TestModelAvailability` and `tests/integration/test_prompt_naming_fixed.py` have no `api` marker.
+
 `pytest.ini` runs tests in parallel. Add `-n0` to run them in one process. Tests marked `api` call real providers and need API keys; CI runs them too. Tests marked `installation` build virtual environments and need `-n0`.
 
 ### 1. Running PRs

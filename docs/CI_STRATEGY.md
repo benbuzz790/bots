@@ -31,7 +31,7 @@ A failing unit test is what blocks a merge.
 
 Three jobs:
 
-- **Tests with coverage.** The whole suite in parallel, including the tests that call the Anthropic, OpenAI, and Gemini APIs (the keys are repository secrets). Then the installation tests and the serial end-to-end tests, each with `-n0`. Coverage must be at least 50%.
+- **Tests with coverage.** The whole suite in parallel, including the tests that call the Anthropic, OpenAI, and Gemini APIs (the keys are repository secrets). Then the installation tests and the serial end-to-end tests, each with `-n0`. Coverage must be at least 50%. Each of these steps runs only if `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` is set. If neither secret is available (a pull request from a fork, for example), the test, installation, serial and coverage steps are all skipped and the job still succeeds. Open the job and check that the steps ran before you rely on a green result.
 - **Code quality.** black, isort, and flake8 must pass here. mypy runs but does not fail the job.
 - **Security.** Bandit over `bots/`. It uploads a report and does not fail the job.
 
@@ -39,7 +39,7 @@ These jobs do not block a merge, but look at them before merging. A red API test
 
 ### CI (after merge)
 
-Runs on `main` after a merge: the full suite serially (`-n 0`), the integration tests, the same linters, and `actionlint` on the workflow files. The test jobs are skipped when the API key secrets are not available.
+Runs on `main` after a merge: the full suite serially (`-n 0`), the integration tests, the same linters, and `actionlint` on the workflow files. The full-suite step runs if `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` is set. The integration step needs both keys: with only one, it is skipped.
 
 ### Security Scan
 
@@ -76,15 +76,17 @@ The versions are black 26.12.0 and isort 9.0.2. When you upgrade one, change all
 Useful selections:
 
 ```bash
-# Everything that needs no API key (what to run before pushing)
+# Everything without the api and installation markers (what to run before pushing)
 pytest tests -m "not api and not installation"
 
 # The API tests (needs keys; costs a little money)
 pytest tests -m "api and not installation"
 
-# The installation tests. They skip themselves under xdist, so use -n0.
-pytest tests/test_install_in_fresh_environment.py -n0
+# The installation tests (two files). They skip themselves under xdist, so use -n0.
+pytest tests -m installation -n0
 ```
+
+The first selection is not fully keyless. `tests/unit/test_model_validation.py::TestModelAvailability` and `tests/integration/test_prompt_naming_fixed.py` call the Anthropic API but have no `api` marker. They skip themselves, or fall back, when `ANTHROPIC_API_KEY` is not set. The Fast Checks command also selects the first of them; that job has no key, so the test is skipped there.
 
 `-n0` turns parallel running off. Do not use `-p no:xdist`: `pytest.ini` passes `-n`, which fails without the plugin.
 

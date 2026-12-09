@@ -86,7 +86,7 @@ while True:
 
 After each call, `session.last_command_response` holds only the text that is not a bot reply: command output, a chat error with its recovery notice, and auto-stash messages. The interactive CLI displays that part and leaves replies to its real-time callbacks. A frontend that shows the return value of `input()` does not need it.
 
-A chat error does not raise. The session restores the bot from its automatic backup and returns `Chat error: ...` followed by the restore message.
+A chat error does not raise. The session tries to restore the bot from its automatic backup and returns `Chat error: ...` followed by the restore message. The restore is not guaranteed: it uses the one stored backup (which is older if the latest backup failed), it can fail, and `auto_backup` or `auto_restore_on_error` can be off. Read the restore message.
 
 To get tool calls as they happen, give the bot a callbacks object (see [Callbacks](observability/CALLBACKS.md)) that calls your frontend from `on_tool_start` and `on_tool_complete`. `RealTimeDisplayCallbacks` in `bots/dev/cli.py` is the terminal version.
 
@@ -96,8 +96,9 @@ Some handlers ask their own questions with `input()` and `print()`. Under a non-
 
 - `/save` and `/load` ask for a filename.
 - `/fp` and `/broadcast_fp` run a wizard.
-- `/p`, `/r`, and `/d` ask you to choose a prompt when the search is ambiguous or empty.
+- `/p`, `/r`, and `/d` ask you to choose a prompt when the search is ambiguous or empty. `/d` also asks for confirmation when exactly one prompt matches.
 - `/auto` reads the ESC key from the terminal.
+- `/lastfork` and `/nextfork` print the content of the node they move to, and return only a status message.
 
 The other commands only return text. [CLI Handler Return Format](HANDLER_RETURN_FORMAT.md) describes what handlers return.
 

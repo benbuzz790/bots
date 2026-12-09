@@ -335,9 +335,11 @@ sum(increase(bot_cost_total_usd[24h])) / sum(increase(bot_api_calls_total[24h]))
 #### Cache Share of the Prompt
 
 ```promql
-sum(rate(bot_tokens_used{token_type="cached"}[5m])) /
-  (sum(rate(bot_tokens_used{token_type="cached"}[5m])) + sum(rate(bot_tokens_used{token_type="input"}[5m])))
+(sum(rate(bot_tokens_used{token_type="cached"}[5m])) or vector(0)) /
+  ((sum(rate(bot_tokens_used{token_type="cached"}[5m])) or vector(0)) + sum(rate(bot_tokens_used{token_type="input"}[5m])))
 ```
+
+The `or vector(0)` matters: the `cached` series exists only after a call has used the cache. Without the fallback, the query returns no data, not zero, when no call has used it.
 
 **Use case:** See how much of the prompt goes through the cache. The `cached` count includes cache writes as well as cache reads, so this is an upper bound on the cache hit rate. Only `AnthropicBot` records cached tokens.
 
@@ -354,8 +356,10 @@ topk(3, sum by (provider) (increase(bot_cost_total_usd[7d])))
 #### Sudden Cost Spike
 
 ```promql
-(sum(rate(bot_cost_total_usd[5m])) - sum(rate(bot_cost_total_usd[5m] offset 1h))) * 60 > 0.5
+(sum(rate(bot_cost_total_usd[5m])) - (sum(rate(bot_cost_total_usd[5m] offset 1h)) or vector(0))) * 60 > 0.5
 ```
+
+The `or vector(0)` gives a zero baseline when there is no data from an hour ago, so the alert can also fire for a process that started less than an hour before the spike.
 
 **Alert threshold:** Cost rate increased by $0.50/min
 

@@ -24,9 +24,12 @@ Once inside, type a message to talk to the bot, type a slash command to control 
 
 You can put one command at the end of a message. The CLI sends the message first, then runs the command, so `Fix the failing tests /auto` sends the task and then lets the bot work on its own. Only a registered command counts: a message that ends in something like `/usr/bin` is sent as plain text.
 
-Press Ctrl+C to interrupt the bot. If it is in the middle of running tools, the tools that already finished keep their results, the rest are recorded as cancelled, and the conversation stays valid, so you can keep chatting from there.
+Press Ctrl+C to interrupt the bot and return to the prompt. What happens to tools that are running depends on how the bot was created:
 
-If a message fails (an API error, for example), the CLI prints the error and restores the bot from its automatic backup, so the conversation is as it was before the message.
+- **A bot the CLI created at startup.** The tools that already finished keep their results, the rest are recorded as cancelled, and the conversation stays valid. You can keep chatting from there.
+- **A bot from `/load`, or one the CLI restored from a backup** (after `/restore`, `/undo` or a failed message). The response runs in a worker thread. Ctrl+C stops the wait and gives you the prompt back, but it does not reach the worker. A tool that is already running continues in the background, and so can the tools after it. They can still change files after the prompt returns. Wait for a long tool to finish, or close the CLI, before you rely on the state of your files.
+
+If a message fails (an API error, for example), the CLI prints the error and tries to restore the bot from its automatic backup. Normally that puts the conversation back as it was before the message. There are three limits. The CLI keeps one backup, and if the backup before this message could not be taken, the restore uses the older one, so you lose what happened in between. The restore itself can fail, and the CLI says so. And both steps can be turned off with `/config set auto_backup false` or `/config set auto_restore_on_error false`. For work you cannot lose, use `/save`.
 
 ## Moving around the tree
 
@@ -93,7 +96,9 @@ Enter continue_prompt (default: ok):
 # the three endpoints are built in parallel, each as its own branch
 ```
 
-`/broadcast_fp` is the same wizard applied to leaves. It lists the leaves below your current node, asks which ones you want (numbers, or `all`), then runs your chosen pattern on each. After the example above, you could broadcast a single follow-up to all three new branches:
+`/broadcast_fp` is the same wizard applied to leaves. It lists the leaves below your current node, asks which ones you want (numbers, or `all`), then is meant to run your chosen pattern on each.
+
+**Known problem: `/broadcast_fp` does not work at present.** The handler passes its leaf selection through to the pattern as extra arguments that no pattern accepts. Every leaf fails, no prompt is sent, and the CLI still prints `Broadcast complete`. Until the handler is fixed, move to each leaf (`/leaf`) and send the prompt there, or call `fp.broadcast_to_leaves` from Python. The intended session looks like this:
 
 ```text
 You: /broadcast_fp
@@ -133,7 +138,7 @@ Load filename (or number from list): 1
 
 For lighter-weight safety within a session, the CLI keeps one backup of the bot state. It takes the backup automatically before each of your messages and before `/fp`, `/broadcast_fp`, `/combine_leaves`, `/auto`, and `/load`. `/backup` takes one on demand, `/backup_info` reports what's stored, and `/restore` rolls back to it. `/undo` is a shorthand for `/restore`, handy right after a step you'd rather take back.
 
-If the bot is editing real files, `/auto_stash` adds a layer of protection by creating a git stash before each of your messages, with an AI-generated description, so you can experiment and roll the working tree back. The CLI tells you each time it creates a stash. `/load_stash` applies a specific stash by index or by part of its name.
+If the bot is editing real files, `/auto_stash` adds a layer of protection by creating a git stash before each of your messages, with an AI-generated description, so you can experiment and roll the working tree back. The stash covers changes to tracked files only. A new file that git does not track yet is not in the stash, so there is no snapshot of it to go back to: `git add` new files you care about, or copy them, before you let the bot edit them. The CLI tells you each time it creates a stash. `/load_stash` applies a specific stash by index or by part of its name.
 
 ```text
 /auto_stash          # toggle automatic git stashing on

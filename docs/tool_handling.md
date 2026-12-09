@@ -52,7 +52,7 @@ The check is `_defined_in(obj, namespace, name, source)`:
 - If the module source has a top-level `def` or `class` with that name, and the namespace still holds that object under that name, the object is local. This also covers a local function wrapped by an imported decorator that does not set `__wrapped__`.
 - Otherwise the object is local only if its `__globals__` is the module namespace (after `inspect.unwrap`), or, for objects without `__globals__`, if its `__module__` is the module's name.
 
-`_add_tools_from_module` (source-only modules) and `from_dict` (loading) use this check. `_add_tools_from_file` takes its names from the `def` statements in the file, so imported functions are not candidates there either.
+`_add_tools_from_module` (source-only modules) and `from_dict` (loading) use this check. `_add_tools_from_file` takes its names from the `def` statements in the file, so imported functions are normally not candidates there either. There is one exception. It collects nested definitions too, and then looks each name up in the module. If a file imports a function (`view`, say) and also has a method or nested function with the same name, the lookup finds the imported function and tags it with this file's context. A later `add_tool(view)` then uses that wrong context. Avoid giving a method the name of a function the file imports.
 
 ## Adding Tools
 
@@ -70,7 +70,7 @@ The check is `_defined_in(obj, namespace, name, source)`:
 
 ### A file: `_add_tools_from_file(path)`
 
-The handler reads the file, executes it in a new module (with the file's directory on `sys.path` during execution), and adds each function that has a `def` in the file and a name that does not start with an underscore. Failures raise `ModuleLoadError`.
+The handler reads the file, executes it in a new module (with the file's directory on `sys.path` during execution), and adds each function that has a `def` in the file and a name that does not start with an underscore. A path that does not exist raises `FileNotFoundError`. Other failures raise `ModuleLoadError`. Catch both.
 
 ### A module: `_add_tools_from_module(module)`
 
@@ -98,7 +98,7 @@ Providers reject a conversation where a tool call has no result. So an interrupt
 - Cancellation results are built from the call's identity only. The arguments are not parsed, so a call with malformed arguments still gets a result.
 - `Bot._cvsn_respond` attaches those results to the conversation node that holds the calls, then lets the interrupt continue to the caller. This also covers an interrupt before any tool starts (for example, in a callback): every call is then cancelled without running.
 
-The conversation is valid after an interrupt, and the next `respond()` works.
+After an interrupt in that interval, the conversation is valid and the next `respond()` works. The protected interval is from the moment the calls are on the node until `exec_requests()` returns. An interrupt in the short gap after that, before the results are attached to the node, is not handled: the node can keep calls without results. The same is true when `respond` runs in a worker thread, as it does in the CLI after `/load`: the interrupt goes to the waiting thread, not to the tools.
 
 ## Saving, Loading and Copying
 
@@ -150,7 +150,7 @@ Then the handler restores dynamic functions and the tool registry. At the end it
 
 ### Why both source and dill
 
-Source code is portable: it works in another process and on another machine, and a person can read it. dill is not portable in the same way, but it can carry objects that are not in the module source, such as an imported decorator or a helper defined elsewhere. The handler stores both. On load, dill failures are silent for callables because step 4 recreates everything the source defines; only a function that exists in neither place is lost, and the final check reports it.
+Source code is portable: it works in another process and on another machine, and a person can read it. dill is not portable in the same way, but it can carry objects that are not in the module source, such as an imported decorator or a helper defined elsewhere. The handler stores both. On load, dill failures are silent for callables because step 4 recreates everything the source defines; only a function that exists in neither place is lost, and the final check reports it. The final check compares tool names only. It does not check what a tool depends on: if dill could not restore a callable that a tool uses, the tool is still recreated from source and passes the check, and then fails when it is called.
 
 ### Dynamic functions
 
@@ -160,7 +160,7 @@ A function with no retrievable source and no module context is saved by `_serial
 
 Bots are copied in memory by `copy.deepcopy`, by `bot * n`, and by tools such as `branch_self`. A copy does not go through JSON, so `Bot.__deepcopy__` calls `to_dict(for_persistence=True, json_safe_globals=False)`: `list` and `dict` globals are kept as they are, including ones JSON cannot write, and the copied tools can still read them.
 
-`to_dict(for_persistence=False)` leaves globals out completely. `Bot._serialize_for_deepcopy` uses it; that is the state `pickle` gets through `Bot.__getstate__`.
+`pickle` gets its state from `Bot._serialize_for_deepcopy`, through `Bot.__getstate__`. Normally that state holds the tool handler serialized with dill. Only if dill fails does it fall back to `to_dict(for_persistence=False)`, which leaves globals out completely.
 
 ## Errors
 
@@ -184,7 +184,8 @@ class ModuleLoadError(ToolHandlerError): ...    # A file or module could not be 
 
 - `@toolify` string conversion: for an `Optional[...]` parameter, the strings `"None"` and `"null"` become `None`, unless `str` is one of the allowed types. With `Optional[str]`, `"None"` stays a string.
 - `@log_errors` writes to `error_log.txt` only when the function raises or returns a string that starts with `"Tool Failed:"`. Other output is not treated as a failure, even if it starts with `"Error:"`. The call's arguments are logged only with `@log_errors(log_arguments=True)`.
-- The file tools (`view`, `python_edit`, `markdown_edit`, `patch_edit`) remove a leading byte-order mark when they read and write. They do not strip whitespace, so indentation and the final newline are kept.
+- The editing tools (`python_edit`, `markdown_edit`, `patch_edit`) remove a leading byte-order mark when they read and write. They do not strip whitespace, so indentation and the final newline are kept.
+- `view` is different. It only reads. It does not remove a leading byte-order mark, and it removes trailing whitespace from each line it shows, so do not use its output to check trailing whitespace.
 
 ## Security
 

@@ -89,7 +89,7 @@ bot.add_tools(code_tools)   # adds view(), view_dir(), and patch_edit()
 bot.respond("Create a Flask app in app.py with a basic /health route.")
 ```
 
-Once a bot has built up useful context, save it. `save` writes the entire bot to one `.bot` file: the full conversation tree, every tool as source code, and all the configuration. `load` restores it exactly, on this machine or any other, and puts the bot back on the conversation node where it was saved.
+Once a bot has built up useful context, save it. `save` writes the entire bot to one `.bot` file: the full conversation tree, every tool as source code, and all the configuration. `load` restores these on this machine or any other, and puts the bot back on the conversation node where it was saved. Two things are not in the file: callbacks, which you attach again after loading, and the packages your tools import, which must be installed on the machine that loads the bot.
 
 ```python
 bot.respond("Read every Python file here and map out the architecture.")
