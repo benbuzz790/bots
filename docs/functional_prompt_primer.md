@@ -15,7 +15,12 @@ bot = bots.AnthropicBot()
 
 ## The shape of every functional prompt
 
-Each functional prompt takes a bot as its first argument and returns the responses (strings) together with the conversation nodes those responses live at. Most return a tuple of two lists, one entry per prompt or turn. The ones that produce a single answer (`single_prompt`, `tree_of_thought`, `recombine`) return one `(response, node)` pair, and `par_dispatch` returns one result per bot. The nodes let you navigate or inspect the resulting tree afterward.
+Each functional prompt takes a bot as its first argument and returns the responses (strings) together with the conversation nodes those responses live at. Most return a tuple of two lists, one entry per prompt or turn. The nodes let you navigate or inspect the resulting tree afterward.
+
+There are two exceptions:
+
+- The patterns that produce a single answer (`single_prompt`, `tree_of_thought`, `recombine`) return one `(response, node)` pair.
+- `par_dispatch` takes a list of bots, not one bot, and returns a list with one `(response, node)` pair per bot.
 
 ```python
 responses, nodes = fp.chain(bot, ["First step.", "Second step."])
@@ -170,7 +175,13 @@ A recombinator returns `(text, node)`. If the node has no parent, `recombine` at
 
 After you've grown a tree with several branches, `broadcast_to_leaves` sends the same prompt to every leaf below the bot's current position at once. It's the natural follow-up to a branching workflow: build several files in parallel, then broadcast "add error handling and tests" to all of them. The `skip` argument is required and takes a list of labels; any leaf carrying one of those labels (exact match) is left alone. Each leaf gets one turn unless you pass both `continue_prompt` and `stop_condition`, in which case each leaf loops like `prompt_while`.
 
+"Below the bot's current position" matters. `branch` leaves the bot on the last branch's response, so a broadcast straight after it reaches only that branch. Save the branching position first and go back to it before you broadcast:
+
 ```python
+branch_point = bot.conversation          # remember where the branches start
+fp.branch(bot, ["Write auth.py.", "Write api.py.", "Write data.py."])
+
+bot.conversation = branch_point          # go back, so every branch is below the bot
 fp.broadcast_to_leaves(
     bot,
     "Add error handling and a docstring.",
@@ -214,8 +225,8 @@ A stop condition is any function from a bot to a boolean. The library ships the 
 - `tool_used` — the inverse; stop as soon as a tool is used.
 - `said_DONE` and `said_READY` — stop when the bot's reply contains "DONE" or "READY" (capitals required). Useful when you want the bot to signal completion in words.
 - `error_in_response` — stop if the reply contains "error", "failed", "exception", "traceback", or "syntax".
-- `no_new_tools_used` — stop when a turn uses tools, but none the previous turn didn't already use.
-- `five_iterations` — stop on the fifth check. A simple cap on a loop.
+- `no_new_tools_used` — stop when a turn uses tools, and every one of them was also used in the previous turn of the same loop. The first check in a loop only records the tools and never stops.
+- `five_iterations` — stop on the fifth check in a loop. A simple cap.
 
 The last two keep state on the bot between checks. Every loop clears that state before it starts: each `prompt_while`, each step of `chain_while`, and each branch of `branch_while` and `par_branch_while`. A loop that ended early does not shorten the next one.
 
@@ -358,4 +369,6 @@ A few habits make these patterns work better. Keep prompts specific; the same cl
 
 ## In the CLI
 
-Every pattern here is also available interactively. Inside the CLI, `/fp` opens a wizard that lets you pick a functional prompt, enter its prompts, and choose a stop condition on the spot, while `/broadcast_fp` applies a chosen functional prompt to the leaves you select. See the [CLI Primer](CLI_PRIMER.md) for the full set of commands.
+Most patterns here are also available interactively. Inside the CLI, `/fp` opens a wizard that lets you pick a functional prompt, enter its prompts, and choose a stop condition on the spot. The wizard does not offer `prompt_for` or `par_dispatch`; call those from Python.
+
+`/broadcast_fp` applies a chosen functional prompt to the leaves you select. It runs the pattern on one leaf at a time. When it finishes, it reports how many leaves ran and lists each leaf that failed, with its error. See the [CLI Primer](CLI_PRIMER.md) for the full set of commands.

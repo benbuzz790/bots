@@ -309,7 +309,6 @@ bot = AnthropicBot(callbacks=LoggingCallbacks())
 Track metrics and send to external system:
 
 ```python
-from bots.observability import metrics
 from bots.observability.callbacks import BotCallbacks
 import time
 import requests
@@ -380,7 +379,23 @@ class CompositeCallbacks(BotCallbacks):
             except Exception as e:
                 print(f"Callback error: {e}")
 
-    # ... implement the other methods in the same way
+    def on_respond_error(self, error, metadata=None):
+        for cb in self.callbacks:
+            try:
+                cb.on_respond_error(error, metadata)
+            except Exception as e:
+                print(f"Callback error: {e}")
+
+    def on_api_call_complete(self, metadata=None):
+        for cb in self.callbacks:
+            try:
+                cb.on_api_call_complete(metadata)
+            except Exception as e:
+                print(f"Callback error: {e}")
+
+    # A method that is not forwarded here is inherited from BotCallbacks and does
+    # nothing, so forward every event that one of the combined callbacks handles
+    # (the tool events too, in the same way).
 
 # Use it
 from bots.observability.callbacks import ProgressCallbacks, OpenTelemetryCallbacks
@@ -476,7 +491,6 @@ Combine OpenTelemetry callbacks with custom metrics:
 
 ```python
 from bots import AnthropicBot
-from bots.observability import metrics
 from bots.observability.callbacks import OpenTelemetryCallbacks
 from bots.observability.callbacks import BotCallbacks
 import logging
@@ -613,7 +627,6 @@ def test_logging_callbacks(capsys):
 Track and alert on API costs:
 
 ```python
-from bots.observability import metrics
 from bots.observability.callbacks import BotCallbacks
 
 class CostTrackingCallbacks(BotCallbacks):
@@ -725,7 +738,6 @@ print(f"Slowest tool: {summary['slowest_tool'][0]} ({summary['slowest_tool'][1]:
 Create detailed audit logs for compliance:
 
 ```python
-from bots.observability import metrics
 from bots.observability.callbacks import BotCallbacks
 import json
 import datetime
@@ -787,7 +799,7 @@ bot = AnthropicBot(callbacks=callbacks)
 
 The callback system provides a powerful, flexible way to monitor and respond to bot operations:
 
-- **12 callback methods**, seven of which the framework calls (respond, API-call complete, and tool events)
+- **12 callback methods**, all called by the framework (respond, API-call, step and tool events)
 - **All methods optional** - implement only what you need
 - **Built-in implementations** for common use cases (progress, OpenTelemetry)
 - **Easy to extend** with custom callbacks

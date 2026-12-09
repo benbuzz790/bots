@@ -26,6 +26,12 @@ export BOTS_OTEL_EXPORTER=console          # traces: console, otlp or none
 export BOTS_OTEL_METRICS_EXPORTER=otlp     # metrics: console, otlp or none
 ```
 
+The `otlp` exporters need one more package, which the core installation does not include. Without it, the framework falls back to the console exporter:
+
+```bash
+pip install opentelemetry-exporter-otlp-proto-grpc
+```
+
 ```python
 from bots import AnthropicBot
 
@@ -38,8 +44,10 @@ response = bot.respond("Hello!")
 **Disable observability:**
 
 ```bash
-export OTEL_SDK_DISABLED=true   # no tracing, and no metrics unless BOTS_OTEL_METRICS_ENABLED=true
+export OTEL_SDK_DISABLED=true   # no tracing and no OpenTelemetry metrics
 ```
+
+`OTEL_SDK_DISABLED=true` turns off metrics too, even with `BOTS_OTEL_METRICS_ENABLED=true`: the OpenTelemetry SDK then gives the framework a no-op meter, so no metrics are exported.
 
 To disable tracing for one bot only, pass `enable_tracing=False` to its constructor. That bot then creates no spans at all: no response or API spans, and no tool spans.
 
@@ -338,7 +346,8 @@ exporters:
     endpoint: "0.0.0.0:8889"
     # Keep the metric names as the framework defines them. Without this, the collector
     # appends unit suffixes (_seconds, _total) and the queries in these guides do not match.
-    add_metric_suffixes: false
+    # Collector v0.154.0 and later ignore the older `add_metric_suffixes: false` setting.
+    translation_strategy: UnderscoreEscapingWithoutSuffixes
   debug:
     verbosity: basic
 
@@ -952,9 +961,9 @@ Set these before Python starts.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OTEL_SDK_DISABLED` | `false` | `true` disables tracing. Metrics follow it unless `BOTS_OTEL_METRICS_ENABLED` is set. |
+| `OTEL_SDK_DISABLED` | `false` | `true` disables tracing and OpenTelemetry metrics. `BOTS_OTEL_METRICS_ENABLED=true` does not override it. |
 | `BOTS_OTEL_EXPORTER` | `none` | Trace exporter: `console`, `otlp` or `none` |
-| `BOTS_OTEL_METRICS_ENABLED` | follows tracing | `true` or `false`: turn metrics on or off independently of tracing |
+| `BOTS_OTEL_METRICS_ENABLED` | follows tracing | `false` turns metrics off while tracing stays on. `true` has no effect when `OTEL_SDK_DISABLED=true`. |
 | `BOTS_OTEL_METRICS_EXPORTER` | `none` | Metrics exporter: `console`, `otlp` or `none` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | exporter default (`http://localhost:4317`) | OTLP endpoint for traces and metrics |
 | `OTEL_SERVICE_NAME` | `bots` | Service name on traces and metrics |
@@ -1031,7 +1040,7 @@ Expected: `opentelemetry-api`, `opentelemetry-sdk`, and `opentelemetry-exporter-
 
 ### Metric names do not match the queries
 
-The collector's Prometheus exporter appends unit suffixes by default (`bot_api_call_duration_seconds_bucket`). Set `add_metric_suffixes: false` in the collector config, as shown above.
+The collector's Prometheus exporter appends unit suffixes by default (`bot_api_call_duration_seconds_bucket`). Set `translation_strategy: UnderscoreEscapingWithoutSuffixes` in the collector config, as shown above. Collector v0.154.0 and later ignore the older `add_metric_suffixes: false` setting; if your config still uses it, that is the cause. On a collector too old to know `translation_strategy`, use `add_metric_suffixes: false`.
 
 ### High overhead
 

@@ -70,7 +70,7 @@ The check is `_defined_in(obj, namespace, name, source)`:
 
 ### A file: `_add_tools_from_file(path)`
 
-The handler reads the file, executes it in a new module (with the file's directory on `sys.path` during execution), and adds each function that has a top-level `def` in the file and a name that does not start with an underscore. Failures raise `ModuleLoadError`.
+The handler reads the file, executes it in a new module (with the file's directory on `sys.path` during execution), and adds each function that has a top-level `def` in the file and a name that does not start with an underscore. A path that does not exist raises `FileNotFoundError`. Other failures raise `ModuleLoadError`. Catch both.
 
 ### A module: `_add_tools_from_module(module)`
 
@@ -101,7 +101,9 @@ Providers reject a conversation where a tool call has no result. So an interrupt
 
 Tool spans (`tools.execute_all` and one span per tool) follow the owning bot: a bot created with `enable_tracing=False` creates none.
 
-The conversation is valid after an interrupt, and the next `respond()` works.
+An interrupt at any point from the moment the calls are on the node until their results are stored leaves a valid conversation, and the next `respond()` works.
+
+When `respond` runs in a worker thread, as it does in the CLI after `/load` or a restore from backup, the CLI raises the `KeyboardInterrupt` inside that worker (`bots/utils/interrupt_handler.py`), so the same cancellation results are recorded. Python delivers it at the worker's next bytecode instruction. A tool that is blocked in a long system call, such as waiting on a subprocess, sees the interrupt only when that call returns. Until then the CLI waits and says that the tool is still running.
 
 ## Saving, Loading and Copying
 
@@ -153,7 +155,7 @@ Then the handler restores dynamic functions and the tool registry. At the end it
 
 ### Why both source and dill
 
-Source code is portable: it works in another process and on another machine, and a person can read it. dill is not portable in the same way, but it can carry objects that are not in the module source, such as an imported decorator or a helper defined elsewhere. The handler stores both. On load, dill failures are silent for callables because step 4 recreates everything the source defines; only a function that exists in neither place is lost, and the final check reports it.
+Source code is portable: it works in another process and on another machine, and a person can read it. dill is not portable in the same way, but it can carry objects that are not in the module source, such as an imported decorator or a helper defined elsewhere. The handler stores both. On load, dill failures are silent for callables because step 4 recreates everything the source defines; only a function that exists in neither place is lost, and the final check reports it. The final check compares tool names only. It does not check what a tool depends on: if dill could not restore a callable that a tool uses, the tool is still recreated from source and passes the check, and then fails when it is called.
 
 ### Dynamic functions
 
@@ -163,7 +165,7 @@ A function with no retrievable source and no module context is saved by `_serial
 
 Bots are copied in memory by `copy.deepcopy`, by `bot * n`, and by tools such as `branch_self`. A copy does not go through JSON, so `Bot.__deepcopy__` calls `to_dict(for_persistence=True, json_safe_globals=False)`: `list` and `dict` globals are kept as they are, including ones JSON cannot write, and the copied tools can still read them. The other non-JSON values are not carried over by the copy, and a copy never raises the `ValueError` above.
 
-`to_dict(for_persistence=False)` leaves globals out completely. `Bot._serialize_for_deepcopy` uses it; that is the state `pickle` gets through `Bot.__getstate__`.
+`pickle` gets its state from `Bot._serialize_for_deepcopy`, through `Bot.__getstate__`. Normally that state holds the tool handler serialized with dill. Only if dill fails does it fall back to `to_dict(for_persistence=False)`, which leaves globals out completely.
 
 ## Errors
 
@@ -186,8 +188,10 @@ class ModuleLoadError(ToolHandlerError): ...    # A file or module could not be 
 ### Related decorator behaviour
 
 - `@toolify` string conversion: for an `Optional[...]` parameter, the strings `"None"` and `"null"` become `None`, unless `str` is one of the allowed types. With `Optional[str]`, `"None"` stays a string.
+- `@toolify` with a union of several types (`int | float`, `Optional[int | str]`): a string argument is tried as `bool` (only `"true"` and `"false"`), then `int`, then `float`, then the other members in the order written, with `str` last. So `"5"` for `int | str` becomes `5`, and `"five"` stays a string. If no member accepts the value, it is passed on unchanged.
 - `@log_errors` writes to `error_log.txt` only when the function raises or returns a string that starts with `"Tool Failed:"`. Other output is not treated as a failure, even if it starts with `"Error:"`. The call's arguments are logged only with `@log_errors(log_arguments=True)`.
-- The file tools (`view`, `python_edit`, `markdown_edit`, `patch_edit`) remove a leading byte-order mark when they read and write. They do not strip whitespace, so indentation and the final newline are kept.
+- The editing tools (`python_edit`, `markdown_edit`, `patch_edit`) remove a leading byte-order mark when they read and write. They do not strip whitespace, so indentation and the final newline are kept.
+- `view` is different. It only reads. It does not remove a leading byte-order mark, and it removes trailing whitespace from each line it shows, so do not use its output to check trailing whitespace.
 
 ## Security
 
@@ -204,3 +208,5 @@ class ModuleLoadError(ToolHandlerError): ...    # A file or module could not be 
 | Context tags on imported functions | `tests/unit/test_review_tool_context.py` |
 | Ctrl+C results, decorated local tools, non-JSON globals | `tests/unit/test_review_round2_base.py` |
 | The save rule for non-JSON globals of every type | `tests/unit/test_followup_save_globals.py` |
+| Ctrl+C before results are stored, tool spans and `enable_tracing`, top-level names in files | `tests/unit/test_followup_batch3_tools.py` |
+| Ctrl+C in a worker thread, `@toolify` unions | `tests/unit/test_followup_cli2_fixes.py` |

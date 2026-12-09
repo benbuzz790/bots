@@ -2,7 +2,7 @@
 ## Overview
 The `@toolify` decorator includes automatic truncation as an emergency measure to prevent context overload from pathological cases where tools return extremely large outputs.
 ## How It Works
-When a tool returns output longer than 20,000 characters, the decorator automatically truncates the output from the middle while preserving the start and end content. This is an emergency safeguard for extreme cases.
+When a tool returns output longer than 20,000 characters, the decorator automatically truncates the output from the middle while preserving the start and end content. This is an emergency safeguard for extreme cases. It covers the results of successful calls only: a contract failure message and the text of an exception are returned before this step, so they are not truncated, however long they are.
 ## Default Behavior
 Truncation is **always enabled** and cannot be configured. The settings are:
 - **Threshold**: 20,000 characters (~200 lines at 100 chars/line)
@@ -39,7 +39,7 @@ This feature is **fully backward compatible**:
 ### Implementation
 Truncation occurs in the `_convert_tool_output()` function after:
 1. Tool execution completes
-2. Result is converted to string (`None` becomes "Tool execution completed without errors"; lists and dicts become JSON)
+2. Result is converted to string (`None` becomes "Tool execution completed without errors"; lists and dicts become JSON, or `str(result)` if they hold a value JSON cannot write, such as a set)
 3. Before returning to the LLM
 ### Performance
 - **Minimal overhead** - Only checks length and slices strings

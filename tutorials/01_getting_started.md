@@ -76,23 +76,32 @@ if __name__ == "__main__":
 python hello_bot.py
 ```
 
-You see two things: the line printed by `greet` when the bot calls it, then the bot's reply. The reply's wording changes from run to run.
+You see two things: the line printed by `greet` when the bot calls it, then the bot's reply.
 
 ```text
 Hello, Ben! Welcome to bots.
-I've sent you a greeting, Ben!
+I'll greet you now, Ben!
 ```
+
+The reply changes from run to run. `respond` is one turn: it runs the tool but does not ask the model for a final answer afterwards. So the reply is what the model said before the tool ran, and if the model said nothing and only called the tool, the reply is the placeholder `~`. To let a bot continue after its tools run, use `prompt_while` from `bots.flows.functional_prompts`.
 
 ## Step 5: Keep the bot
 
 `save` writes the bot, its conversation, and its tools to one file. `load` brings it back where it stopped.
 
-```python
-my_bot.save("hello.bot")
+`my_bot` exists only while `hello_bot.py` runs. Add the save call at the end of `hello_bot.py`, under `print(reply)`, and run the script again:
 
+```python
+    my_bot.save("hello.bot")
+```
+
+Then load the file in a later session, for example in a new script:
+
+```python
 import bots
+
 same_bot = bots.load("hello.bot")
-same_bot.respond("Greet my friend Ada too.")
+print(same_bot.respond("Greet my friend Ada too."))
 ```
 
 ## Next Steps

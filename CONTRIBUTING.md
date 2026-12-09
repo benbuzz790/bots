@@ -24,7 +24,7 @@ make install-dev    # Linux/Mac
 .\make.ps1 install-dev  # Windows
 ```
 
-`requirements-dev.txt` pins black (26.12.0) and isort (9.0.2) to the versions CI uses. A different version formats code differently, so install from this file rather than installing the formatters yourself.
+`requirements-dev.txt` pins black (26.12.0) and isort (9.0.2) to the versions CI uses. A different version formats code differently, so install from this file rather than installing the formatters yourself. `pip install -e ".[dev]"` installs the same development requirements.
 
 ### 2. Set Up Pre-commit Hooks (Recommended)
 
@@ -62,11 +62,13 @@ make clean        # Remove temporary files
 
 ### Running tests
 
-`make test` runs everything, including the tests that call real provider APIs. Those need API keys and cost a little money. Most of the time you want the tests that need neither:
+`make test` runs everything, including the tests that call real provider APIs. Those need API keys and cost a little money. Most of the time you want the tests without the `api` and `installation` markers:
 
 ```bash
 pytest tests -m "not api and not installation"
 ```
+
+Tests that call a provider API carry the `api` marker, so this selection should not make billed calls. If you find one that does, add the marker.
 
 Other useful selections:
 
@@ -119,8 +121,8 @@ All changes to the `main` branch must go through a pull request (PR) process wit
 
 5. **Create Pull Request on GitHub** - Fill out the PR template
 6. **Wait for automated checks:**
-   - **Fast Checks** (linting and the unit tests that need no network) must pass. This is the only check that blocks a merge.
-   - **PR Checks** run the full suite with coverage (threshold 50%), black, isort, flake8, and a Bandit security scan. They do not block a merge, but a failure there needs an explanation.
+   - **Fast Checks** must pass. This is the only check that blocks a merge, and only its unit-test step can fail it. Its black, isort and flake8 steps report warnings and do not fail the job.
+   - **PR Checks** run the full suite with coverage (threshold 50%), black, isort, flake8, and a Bandit security scan. They do not block a merge, but a failure there needs an explanation. The test and coverage steps run only if the repository has an `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` secret. Without one, those steps are skipped and the job still passes, so check the step list before you rely on a green result.
    - CodeRabbit AI will review your code
 7. **Address feedback:**
    - Fix any failing checks

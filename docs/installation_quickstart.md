@@ -10,7 +10,7 @@ Install the latest version straight from the repository:
 pip install git+https://github.com/benbuzz790/bots.git
 ```
 
-If you plan to work on the library itself, clone it and install it in editable mode with the development requirements. `requirements-dev.txt` pins the formatter versions CI uses (black 26.12.0, isort 9.0.2), so install from it rather than relying on the `[dev]` extra alone:
+If you plan to work on the library itself, clone it and install it in editable mode with the development requirements. `requirements-dev.txt` and the `[dev]` extra list the same packages, including the formatter versions CI uses (black 26.12.0, isort 9.0.2), so `pip install -e .[dev]` works as well:
 
 ```bash
 git clone https://github.com/benbuzz790/bots.git
@@ -89,7 +89,7 @@ bot.add_tools(code_tools)   # adds view(), view_dir(), and patch_edit()
 bot.respond("Create a Flask app in app.py with a basic /health route.")
 ```
 
-Once a bot has built up useful context, save it. `save` writes the entire bot to one `.bot` file: the full conversation tree, every tool as source code, and all the configuration. `load` restores it exactly, on this machine or any other, and puts the bot back on the conversation node where it was saved.
+Once a bot has built up useful context, save it. `save` writes the entire bot to one `.bot` file: the full conversation tree, every tool as source code, and all the configuration. `load` restores these on this machine or any other, and puts the bot back on the conversation node where it was saved. Two things are not in the file: callbacks, which you attach again after loading, and the packages your tools import, which must be installed on the machine that loads the bot.
 
 ```python
 bot.respond("Read every Python file here and map out the architecture.")
@@ -102,11 +102,11 @@ expert.respond("Write thorough tests for the main module.")
 
 This turns context into something you build once and reuse. The expensive part, teaching the bot about your project, happens a single time.
 
-Tools are saved as source code together with the module-level values they use. If a tool function reads a module-level list or dict whose contents cannot be stored (a list of locks or open connections, for example), `save` raises a `ValueError` that names the global, rather than writing a file whose tool would fail after loading. Build such objects inside the function instead.
+Tools are saved as source code together with the module-level values they use. If a tool function reads a module-level value that cannot be stored (a lock or an open connection, for example), `save` raises a `ValueError` that names the global, rather than writing a file whose tool would fail after loading. Build such objects inside the function instead. A value that cannot be stored and that no tool reads is left out of the file.
 
 ## Level 3: functional prompts
 
-A single `respond` is one turn. When a task needs many turns in a known shape, functional prompts supply the shape. They live in `bots.flows.functional_prompts`, and they all take a bot and return the responses and the conversation nodes they produced.
+A single `respond` is one turn. When a task needs many turns in a known shape, functional prompts supply the shape. They live in `bots.flows.functional_prompts`. Each one takes a bot and returns the responses and the conversation nodes that hold them; `recombine` and `tree_of_thought` return a single response and node.
 
 ```python
 import bots

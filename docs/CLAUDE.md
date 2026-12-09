@@ -32,6 +32,8 @@ python -m bots.dev.remove_boms
 python -m pytest tests -m "not api and not installation"
 ```
 
+Every test that calls a provider API carries the `api` marker, so this selection makes no billed calls. Mark any new test that does.
+
 `pytest.ini` runs tests in parallel. Add `-n0` to run them in one process. Tests marked `api` call real providers and need API keys; CI runs them too. Tests marked `installation` build virtual environments and need `-n0`.
 
 ### 1. Running PRs

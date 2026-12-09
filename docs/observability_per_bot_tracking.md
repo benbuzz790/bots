@@ -100,6 +100,7 @@ def record_tokens(
     model: str,
     cached_tokens: int = 0,
     bot_id: Optional[str] = None,
+    per_bot_only: bool = False,  # True: add to the bot's totals only (needs bot_id)
 )
 
 def record_cost(
@@ -107,6 +108,7 @@ def record_cost(
     provider: str,
     model: str,
     bot_id: Optional[str] = None,
+    per_bot_only: bool = False,  # True: add to the bot's totals only (needs bot_id)
 )
 
 def record_api_call(
@@ -204,6 +206,10 @@ def get_all_bot_ids() -> List[str]:
 def get_and_clear_last_metrics(bot_id: Optional[str] = None):
     """Get the last recorded metrics and clear them.
 
+    Without a bot_id this reads one slot shared by the whole process. When several
+    bots run at once, the values can belong to another bot, and reading clears them
+    for every reader. Prefer bot.last_metrics or capture_call_metrics().
+
     Args:
         bot_id: Optional bot identifier. If provided, returns and clears bot-specific metrics.
                 If None, returns and clears global metrics (backward compatibility).
@@ -211,7 +217,17 @@ def get_and_clear_last_metrics(bot_id: Optional[str] = None):
     Returns:
         dict: Dictionary with keys: input_tokens, output_tokens, cached_tokens, cost, duration
     """
+
+@contextmanager
+def capture_call_metrics() -> Iterator[Dict[str, float]]:
+    """Collect what is recorded inside the with block, in this thread only.
+
+    Yields a dict with the keys input_tokens, output_tokens, cached_tokens, cost
+    and duration (the last call's). Other threads do not change it.
+    """
 ```
+
+Each bot also has a read-only `last_metrics` property with the same keys, for its most recent API call.
 
 ## Usage Examples
 
@@ -379,7 +395,7 @@ for bot_id in bot_ids:
 
 ## Global Metrics
 
-Recordings without a `bot_id` work as before, and recordings with a `bot_id` also count toward the global totals:
+Recordings without a `bot_id` count toward the global totals only. Recordings with a `bot_id` count toward the global totals and the bot's totals, unless you pass `per_bot_only=True`:
 
 ```python
 # No bot_id: global totals only
@@ -543,6 +559,12 @@ global_cost = metrics.get_total_cost(0.0)   # All costs (including bot_1)
 ```python
 metrics.record_cost(0.015, "anthropic", "claude-sonnet-4-6", bot_id="my_bot")
 ```
+
+### Issue: Global totals are about twice what you expect
+
+**Cause**: A built-in bot recorded each call, and your code recorded the same usage again with a `bot_id`. Both recordings count toward the global totals.
+
+**Solution**: Record each call once. Set `bot.bot_id` and let the bot record its calls. If you attribute calls that are already recorded, pass `per_bot_only=True` to `record_tokens` and `record_cost`.
 
 ### Issue: Metrics from multiple bots mixed together
 

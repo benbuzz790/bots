@@ -217,7 +217,8 @@ exporters:
     # Keep the metric names as the framework defines them (bot_api_call_duration_bucket,
     # bot_cost_total_usd, ...). Without this, the collector appends unit suffixes such as
     # _seconds and _total, and the queries in this guide will not match.
-    add_metric_suffixes: false
+    # Collector v0.154.0 and later ignore the older `add_metric_suffixes: false` setting.
+    translation_strategy: UnderscoreEscapingWithoutSuffixes
     const_labels:
       service: bots-framework
 
@@ -444,19 +445,19 @@ rate(bot_response_time_sum{success="false"}[5m]) / rate(bot_response_time_count{
 **Average API call duration:**
 
 ```promql
-rate(bot_api_call_duration_sum[5m]) / rate(bot_api_call_duration_count[5m])
+sum(rate(bot_api_call_duration_sum[5m])) / sum(rate(bot_api_call_duration_count[5m]))
 ```
 
 **API latency by provider:**
 
 ```promql
-rate(bot_api_call_duration_sum[5m]) / rate(bot_api_call_duration_count[5m]) by (provider)
+sum by (provider) (rate(bot_api_call_duration_sum[5m])) / sum by (provider) (rate(bot_api_call_duration_count[5m]))
 ```
 
 **API latency by model:**
 
 ```promql
-rate(bot_api_call_duration_sum[5m]) / rate(bot_api_call_duration_count[5m]) by (model)
+sum by (model) (rate(bot_api_call_duration_sum[5m])) / sum by (model) (rate(bot_api_call_duration_count[5m]))
 ```
 
 **95th percentile API latency:**
@@ -468,7 +469,7 @@ histogram_quantile(0.95, rate(bot_api_call_duration_bucket[5m]))
 **API call duration by status:**
 
 ```promql
-rate(bot_api_call_duration_sum[5m]) / rate(bot_api_call_duration_count[5m]) by (status)
+sum by (status) (rate(bot_api_call_duration_sum[5m])) / sum by (status) (rate(bot_api_call_duration_count[5m]))
 ```
 
 ---
@@ -953,7 +954,7 @@ The Performance Dashboard provides real-time monitoring of bot response times, A
 
 #### 1. Response Time (p50, p95, p99)
 
-Tracks API call duration percentiles across all providers and models. The panels use `bot_api_call_duration`, because the built-in bots do not record `bot_response_time`.
+Tracks API call duration percentiles across all providers and models. The panels use `bot_api_call_duration`, the time of each provider API call. For the time of a whole `bot.respond()` call, tools included, query `bot_response_time` instead (see [Response Time](#1-response-time-botresponse_time)).
 
 **Alert Configuration:**
 
@@ -1015,7 +1016,7 @@ topk(10, histogram_quantile(0.95, sum(rate(bot_tool_execution_duration_bucket[5m
 
 #### 4. Message Building Duration
 
-Tracks time spent constructing messages before API calls. This panel stays empty unless your code calls `metrics.record_message_building()`; the built-in bots do not.
+Tracks time spent turning the conversation into provider messages before each API call. The Anthropic, OpenAI and Gemini bots all record it.
 
 **PromQL Query:**
 
@@ -1036,8 +1037,10 @@ Single-stat panel showing average response time per model.
 **PromQL Query:**
 
 ```promql
-avg(rate(bot_api_call_duration_sum[5m]) / rate(bot_api_call_duration_count[5m])) by (model)
+sum by (model) (rate(bot_api_call_duration_sum[5m])) / sum by (model) (rate(bot_api_call_duration_count[5m]))
 ```
+
+The sums come before the division so that each call has the same weight. The histogram has one series per status, and an average of the per-series averages would give one slow failed call the same weight as a hundred fast successful ones.
 
 **Color Thresholds:**
 
@@ -1272,7 +1275,7 @@ label_values(bot_api_calls_total{provider=~"$provider"}, model)
         "gridPos": {"h": 4, "w": 6, "x": 0, "y": 16},
         "targets": [
           {
-            "expr": "avg(rate(bot_api_call_duration_sum[5m]) / rate(bot_api_call_duration_count[5m])) by (model)",
+            "expr": "sum by (model) (rate(bot_api_call_duration_sum[5m])) / sum by (model) (rate(bot_api_call_duration_count[5m]))",
             "legendFormat": "{{model}}",
             "refId": "A"
           }

@@ -15,8 +15,8 @@ A **byte-order mark** (BOM, `U+FEFF`) is an invisible character that Windows Pow
 ## What the Repository Already Does
 
 - `bots/utils/unicode_utils.py`: `clean_unicode_string` removes invalid code points and leading BOMs. It keeps all whitespace, so indentation and the final newline do not change.
-- The file tools (`view`, `python_edit`, `markdown_edit`, `patch_edit`) remove a leading BOM when they read and write files.
-- `execute_powershell` sets `[Console]::OutputEncoding` and `$OutputEncoding` to UTF-8 when the session starts, and removes BOMs from files a command creates.
+- The editing tools (`python_edit`, `markdown_edit`, `patch_edit`) remove a leading BOM when they read and write files. One exception: `patch_edit` writes a file back in the encoding it was read in, and for a UTF-16 file that encoding writes a BOM. `view` only reads; it does not change the file.
+- `execute_powershell` sets `[Console]::OutputEncoding` and `$OutputEncoding` to UTF-8 when the session starts, and removes UTF-8 BOMs from files in the current directory after a command. It does not look in subdirectories and does not remove UTF-16 BOMs, so a file created in a new subdirectory can keep its BOM.
 - Pre-commit hooks: `repair-mojibake` (`python -m bots.dev.repair_mojibake_hook`) and `remove-boms` (`python -m bots.dev.remove_boms`). CI also runs `remove_boms` before the linters.
 
 ## Core Principles
@@ -223,7 +223,7 @@ assert_no_mojibake(text, [UNICODE_TEST_STRINGS['emoji_checkmark']])
 
 ## CI
 
-There is no separate encoding job. The encoding tests run with the rest of the test suite in `.github/workflows/pr-checks.yml` and `main.yml`, on Python 3.12.
+There is no separate encoding job. The encoding tests run with the rest of the test suite in `.github/workflows/pr-checks.yml` and `main.yml`, on Python 3.12. Both workflows skip their pytest steps when neither `OPENAI_API_KEY` nor `ANTHROPIC_API_KEY` is set. In that case the encoding tests do not run in CI; run them locally.
 
 ## References
 

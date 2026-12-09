@@ -43,11 +43,16 @@ The [Installation and Quick Start guide](docs/installation_quickstart.md) has th
 
 ```python
 from bots import AnthropicBot
+from bots.flows import functional_prompts as fp
 import bots.tools.code_tools as code_tools
 
 bot = AnthropicBot()                 # reads ANTHROPIC_API_KEY
 bot.add_tools(code_tools)            # the bot can now read and edit files
-print(bot.respond("Create a Flask app in app.py with a /health route."))
+
+# Let the bot work, turn after turn, until it stops calling tools
+responses, nodes = fp.prompt_while(bot, "Create a Flask app in app.py with a /health route.")
+print(responses[-1])
+
 bot.save("flask_helper.bot")         # keep the bot, its tools and the conversation
 ```
 
@@ -69,7 +74,9 @@ A bot does four things: it responds, it uses tools, it saves and loads, and it m
 
 ### Respond
 
-`respond` sends a message, runs any tools the model calls, and returns the final text.
+`respond` sends a message and returns the model's reply as text. If the reply calls tools, `respond` runs them and stores the results in the conversation.
+
+`respond` is one turn. It does not send the tool results back for a final answer. If the reply was only a tool call, the returned text is the placeholder `~`. To let the bot continue until the work is done, use [`prompt_while`](#the-agent-loop-prompt_while).
 
 ```python
 from bots import AnthropicBot
@@ -159,7 +166,7 @@ A loaded bot continues from the node where it was saved, with its tools ready to
 
 Save a bot after it has learned something expensive, such as the layout of a codebase. Then start later sessions from that file.
 
-One limit: a `.bot` file can hold only module-level values that can be serialized. A value that cannot be (an open connection, for example) is left out, or `save` raises a `ValueError` if the value is a list or dict that a tool reads. Create such values inside the tool function.
+One limit: a `.bot` file can hold only module-level values that can be serialized. A value that cannot be (an open connection, for example) is left out. If a tool reads that value, `save` raises a `ValueError` that names it instead. Create such values inside the tool function.
 
 ### Copy
 
@@ -200,7 +207,7 @@ One `respond` call is one turn. Most tasks need many turns in a known pattern: c
 from bots.flows import functional_prompts as fp
 ```
 
-A functional prompt returns two values: the responses, and the conversation nodes that hold them. `recombine` and `tree_of_thought` return one response and one node.
+A functional prompt returns two values: the responses, and the conversation nodes that hold them. There are two exceptions. `recombine` and `tree_of_thought` return one response and one node. `par_dispatch` takes a list of bots and returns a list with one `(response, node)` pair for each bot.
 
 | Function | Pattern |
 |---|---|
@@ -328,7 +335,7 @@ The CLI is an interactive terminal session with a bot. The bot starts with tools
 python -m bots.dev
 ```
 
-Type a message to talk to the bot. Type a command that starts with `/` to control the session. Press Ctrl+C to interrupt the bot; the conversation stays usable.
+Type a message to talk to the bot. Type a command that starts with `/` to control the session. Press Ctrl+C to interrupt the bot. The CLI sends the interrupt to the running tool call, and every tool call still gets a result, so the conversation stays valid. If a tool does not stop within 2 seconds, the CLI says so and keeps waiting. Press Ctrl+C again to stop waiting; the tool then continues in the background and can still change files.
 
 | Commands | Purpose |
 |---|---|
