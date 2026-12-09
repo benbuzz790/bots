@@ -15,6 +15,7 @@
 No network: provider clients are replaced, and every bot gets an explicit dummy key.
 """
 
+import importlib
 import json
 import sys
 import textwrap
@@ -218,7 +219,9 @@ def test_source_module_keeps_tool_wrapped_without_wrapped_attr(tmp_path, monkeyp
     module = ModuleType("round2_source_module")
     module.__source__ = source
 
-    import round2_ext_helpers
+    # importlib rather than an import statement: the module exists only in tmp_path,
+    # and the install test's import scanner would take a statement for a dependency.
+    round2_ext_helpers = importlib.import_module("round2_ext_helpers")
 
     handler = AnthropicToolHandler()
     handler._add_tools_from_module(module)

@@ -57,6 +57,15 @@ def scan_project_for_imports() -> Tuple[List[str], List[str]]:
     from pathlib import Path
     from typing import Dict, Set
 
+    def _catches_import_error(handler: ast.ExceptHandler) -> bool:
+        """True if an except clause catches ImportError (or its subclass ModuleNotFoundError)."""
+        names = {"ImportError", "ModuleNotFoundError"}
+        caught = handler.type
+        if caught is None:
+            return False
+        types = caught.elts if isinstance(caught, ast.Tuple) else [caught]
+        return any(isinstance(t, ast.Name) and t.id in names for t in types)
+
     def get_imports_from_file(file_path: Path) -> Set[str]:
         """Extract all top-level import names from a Python file."""
         try:
@@ -64,7 +73,19 @@ def scan_project_for_imports() -> Tuple[List[str], List[str]]:
             tree = ast.parse(content)
             imports = set()
 
+            # Imports guarded by `try: ... except ImportError:` are optional by design
+            # (an extra like lazy_impl, or a fallback like httpx2 -> httpx), so they
+            # are not requirements.
+            optional = set()
             for node in ast.walk(tree):
+                if isinstance(node, ast.Try) and any(_catches_import_error(h) for h in node.handlers):
+                    for inner in ast.walk(node):
+                        if isinstance(inner, (ast.Import, ast.ImportFrom)):
+                            optional.add(id(inner))
+
+            for node in ast.walk(tree):
+                if id(node) in optional:
+                    continue
                 if isinstance(node, ast.Import):
                     for alias in node.names:
                         imports.add(alias.name.split(".")[0])
