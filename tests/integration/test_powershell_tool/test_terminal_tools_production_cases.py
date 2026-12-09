@@ -444,16 +444,18 @@ import math
         Recycle Bin; `Remove-Item` deletes permanently. This test checks only what both
         have in common: the command succeeds and the target is gone.
         """
+        # Absolute paths: the PowerShell session is shared between tests and keeps the
+        # working directory of whichever test used it last, not this test's temp_dir.
         test_files = []
         for i in range(3):
-            filename = f"test_recycle_{i}.txt"
-            with open(os.path.join(self.temp_dir, filename), "w") as f:
+            path = os.path.join(self.temp_dir, f"test_recycle_{i}.txt")
+            with open(path, "w") as f:
                 f.write(f"Test content {i}\n")
-            test_files.append(filename)
+            test_files.append(path)
 
-        for command, filename in zip(("Remove-Item", "rm", "del"), test_files):
-            result = execute_powershell(f"{command} '{filename}'", timeout="10")
-            self.assertFalse(os.path.exists(filename), f"{command} left {filename} in place: {result}")
+        for command, path in zip(("Remove-Item", "rm", "del"), test_files):
+            result = execute_powershell(f"{command} '{path}'", timeout="10")
+            self.assertFalse(os.path.exists(path), f"{command} left {path} in place: {result}")
 
         test_dir = os.path.join(self.temp_dir, "test_recycle_dir")
         os.makedirs(test_dir, exist_ok=True)
