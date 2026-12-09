@@ -2,11 +2,13 @@
 
 ## Overview
 
-The bots framework provides per-bot observability functions to enable accurate cost and token tracking for concurrent bot executions. This prevents cost attribution errors when multiple bots run simultaneously.
+`bots.observability.metrics` can keep separate token and cost totals for each bot, so that concurrent bots do not mix their numbers.
+
+**This is opt-in.** The totals are kept per `bot_id`, and a recording counts toward a bot only when `bot_id` is passed to the `record_*` function. The built-in bot classes (`AnthropicBot`, `ChatGPT_Bot`, `GeminiBot`) record their API calls **without** a `bot_id`. Their usage appears in the global totals (`get_total_tokens`, `get_total_cost`) only. To get per-bot numbers, your own code must call the `record_*` functions with a `bot_id`, as the examples below show.
 
 ## Problem Statement
 
-When multiple bots run concurrently (e.g., in portfolio_manager_bot scenarios), the global metrics system can cause cost attribution errors. Bots "steal" each other's metrics because `get_and_clear_last_metrics()` clears metrics for ALL bots.
+When several bots run concurrently, the global metrics cannot tell them apart. `get_and_clear_last_metrics()` returns the most recent recording in the process, whichever bot made it, and then clears it for every bot.
 
 **Before (Global Only):**
 ```python
@@ -37,9 +39,9 @@ bot_b_cost = metrics.get_bot_cost("bot_b")  # $0.025
 
 ## API Reference
 
-### Recording Functions (Updated)
+### Recording Functions
 
-All recording functions now accept an optional `bot_id` parameter:
+All recording functions accept an optional `bot_id` parameter:
 
 ```python
 def record_tokens(
@@ -48,14 +50,14 @@ def record_tokens(
     provider: str,
     model: str,
     cached_tokens: int = 0,
-    bot_id: Optional[str] = None,  # NEW
+    bot_id: Optional[str] = None,
 )
 
 def record_cost(
     cost: float,
     provider: str,
     model: str,
-    bot_id: Optional[str] = None,  # NEW
+    bot_id: Optional[str] = None,
 )
 
 def record_api_call(
@@ -63,21 +65,21 @@ def record_api_call(
     provider: str,
     model: str,
     status: str = "success",
-    bot_id: Optional[str] = None,  # NEW
+    bot_id: Optional[str] = None,
 )
 
 def record_tool_execution(
     duration: float,
     tool_name: str,
     success: bool = True,
-    bot_id: Optional[str] = None,  # NEW
+    bot_id: Optional[str] = None,
 )
 
 def record_message_building(
     duration: float,
     provider: str,
     model: str,
-    bot_id: Optional[str] = None,  # NEW
+    bot_id: Optional[str] = None,
 )
 
 def record_response_time(
@@ -85,24 +87,24 @@ def record_response_time(
     provider: str,
     model: str,
     success: bool = True,
-    bot_id: Optional[str] = None,  # NEW
+    bot_id: Optional[str] = None,
 )
 
 def record_error(
     error_type: str,
     provider: str,
     operation: str,
-    bot_id: Optional[str] = None,  # NEW
+    bot_id: Optional[str] = None,
 )
 
 def record_tool_failure(
     tool_name: str,
     error_type: str,
-    bot_id: Optional[str] = None,  # NEW
+    bot_id: Optional[str] = None,
 )
 ```
 
-### Query Functions (New)
+### Query Functions
 
 ```python
 def get_bot_tokens(bot_id: str, since_timestamp: float = 0.0) -> Dict[str, int]:
@@ -178,14 +180,14 @@ metrics.record_tokens(
     input_tokens=1000,
     output_tokens=500,
     provider="anthropic",
-    model="claude-3-5-sonnet-latest",
+    model="claude-sonnet-4-6",
     bot_id="bot_1"
 )
 
 metrics.record_cost(
     cost=0.015,
     provider="anthropic",
-    model="claude-3-5-sonnet-latest",
+    model="claude-sonnet-4-6",
     bot_id="bot_1"
 )
 
@@ -211,14 +213,14 @@ def bot_worker(bot_id: str, num_calls: int):
             input_tokens=100 + i,
             output_tokens=50 + i,
             provider="anthropic",
-            model="claude-3-5-sonnet-latest",
+            model="claude-sonnet-4-6",
             bot_id=bot_id
         )
 
         metrics.record_cost(
             cost=0.001 * (i + 1),
             provider="anthropic",
-            model="claude-3-5-sonnet-latest",
+            model="claude-sonnet-4-6",
             bot_id=bot_id
         )
 
@@ -259,14 +261,14 @@ class WorkOrderBot:
             input_tokens=5000,
             output_tokens=2000,
             provider="anthropic",
-            model="claude-3-5-sonnet-latest",
+            model="claude-sonnet-4-6",
             bot_id=self.bot_id
         )
 
         metrics.record_cost(
             cost=0.035,
             provider="anthropic",
-            model="claude-3-5-sonnet-latest",
+            model="claude-sonnet-4-6",
             bot_id=self.bot_id
         )
 
@@ -295,7 +297,7 @@ from bots.observability import metrics
 
 # Execute bot
 bot_id = "temporary_bot"
-metrics.record_cost(0.015, "anthropic", "claude-3-5-sonnet-latest", bot_id=bot_id)
+metrics.record_cost(0.015, "anthropic", "claude-sonnet-4-6", bot_id=bot_id)
 
 # Get final metrics
 final_cost = metrics.get_bot_cost(bot_id)
@@ -326,16 +328,16 @@ for bot_id in bot_ids:
     print(f"  Input: {tokens['input']}, Output: {tokens['output']}")
 ```
 
-## Backward Compatibility
+## Global Metrics
 
-All existing code continues to work without modification:
+Recordings without a `bot_id` work as before, and recordings with a `bot_id` also count toward the global totals:
 
 ```python
-# Old code (still works)
-metrics.record_tokens(100, 50, "anthropic", "claude-3-5-sonnet-latest")
-metrics.record_cost(0.015, "anthropic", "claude-3-5-sonnet-latest")
+# No bot_id: global totals only
+metrics.record_tokens(100, 50, "anthropic", "claude-sonnet-4-6")
+metrics.record_cost(0.015, "anthropic", "claude-sonnet-4-6")
 
-# Global metrics still available
+# Global totals include every recording, with or without bot_id
 global_tokens = metrics.get_total_tokens(session_start)
 global_cost = metrics.get_total_cost(session_start)
 last_metrics = metrics.get_and_clear_last_metrics()
@@ -345,10 +347,8 @@ last_metrics = metrics.get_and_clear_last_metrics()
 
 All per-bot metrics functions are thread-safe:
 
-- Uses existing `_metrics_lock` for synchronization
-- Safe for concurrent reads and writes
-- No race conditions between bots
-- Atomic operations for get-and-clear
+- One lock (`_metrics_lock`) guards all reads and writes
+- `get_and_clear_last_metrics()` reads and clears in one step
 
 ## Implementation Details
 
@@ -448,7 +448,7 @@ pytest tests/integration/test_concurrent_observability.py -v
 **Before:**
 ```python
 # Global tracking only
-metrics.record_cost(0.015, "anthropic", "claude-3-5-sonnet-latest")
+metrics.record_cost(0.015, "anthropic", "claude-sonnet-4-6")
 cost = metrics.get_total_cost(session_start)
 ```
 
@@ -456,7 +456,7 @@ cost = metrics.get_total_cost(session_start)
 ```python
 # Per-bot tracking
 bot_id = "my_bot_instance"
-metrics.record_cost(0.015, "anthropic", "claude-3-5-sonnet-latest", bot_id=bot_id)
+metrics.record_cost(0.015, "anthropic", "claude-sonnet-4-6", bot_id=bot_id)
 cost = metrics.get_bot_cost(bot_id, session_start)
 ```
 
@@ -466,10 +466,10 @@ You can mix global and per-bot tracking:
 
 ```python
 # Some bots use bot_id
-metrics.record_cost(0.015, "anthropic", "claude", bot_id="bot_1")
+metrics.record_cost(0.015, "anthropic", "claude-sonnet-4-6", bot_id="bot_1")
 
 # Some don't (backward compatible)
-metrics.record_cost(0.025, "anthropic", "claude")
+metrics.record_cost(0.025, "anthropic", "claude-sonnet-4-6")
 
 # Query separately
 bot_1_cost = metrics.get_bot_cost("bot_1")  # Only bot_1's costs
@@ -481,17 +481,17 @@ global_cost = metrics.get_total_cost(0.0)   # All costs (including bot_1)
 - **Memory**: O(n) where n = number of metric recordings per bot
 - **Lookup**: O(1) for bot_id lookup (dictionary-based)
 - **Thread Safety**: Minimal lock contention (single lock for all operations)
-- **Overhead**: Negligible (<1μs per recording)
+- **Queries**: `get_bot_tokens` and `get_bot_cost` scan the bot's whole history on each call
 
 ## Troubleshooting
 
 ### Issue: Bot metrics showing zero
 
-**Cause**: Bot ID not provided during recording
+**Cause**: No `bot_id` was passed when the metrics were recorded. This is always the case for the calls that the built-in bot classes record themselves.
 
-**Solution**: Ensure `bot_id` parameter is passed:
+**Solution**: Record with the `bot_id` parameter in your own code:
 ```python
-metrics.record_cost(0.015, "anthropic", "claude", bot_id="my_bot")
+metrics.record_cost(0.015, "anthropic", "claude-sonnet-4-6", bot_id="my_bot")
 ```
 
 ### Issue: Metrics from multiple bots mixed together
@@ -515,7 +515,7 @@ start_time = time.time() - 0.001  # Ensure > comparison works
 
 ## Related Documentation
 
-- [Observability Overview](observability.md)
-- [Cost Calculator](cost_calculator.md)
-- [Metrics API](metrics_api.md)
-- [OpenTelemetry Integration](opentelemetry.md)
+- [Setup Guide](observability/SETUP.md) - Exporters and environment variables
+- [Cost Tracking](observability/COST_TRACKING.md) - How costs are calculated
+- [Dashboards](observability/DASHBOARDS.md) - Metric list and queries
+- [Callbacks](observability/CALLBACKS.md) - Hooks into bot operations

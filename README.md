@@ -2,35 +2,83 @@
 
 **bots built bots.**
 
-`bots` is a Python library for programming *with* language models instead of just prompting them. A bot is a model plus everything that makes it useful in code: its tools, its full conversation history, its configuration, and the ability to save all of that to a file and load it back later. You work with one through a small, predictable interface, and you compose those calls into larger workflows when a single call isn't enough.
+`bots` is a Python library for writing programs that use language models. A *bot* is a model together with its tools, its conversation history and its settings. You can save a bot to one file and load it again later.
 
-## What makes it different
+The library works with Anthropic (Claude), OpenAI (GPT) and Google (Gemini) models through one interface.
 
-Most agent frameworks store a conversation as a flat list of messages. `bots` stores it as a tree. Every prompt you send is a node, every reply is a child, and you can move to any node and continue from there.
+## Contents
 
-This matters because real work with an agent is rarely a straight line. You try an approach, it doesn't pan out, and you want to go back and try another one without dragging the failed attempt along in the context. A flat list forces a bad trade: either you lose the earlier state, or you keep talking and let the dead end pollute everything that follows. A tree lets you return to any earlier point and branch off in a new direction. The model only ever sees the path from the root to wherever you currently are, so each branch stays clean.
+- [Install](#install)
+- [Quick start](#quick-start)
+- [The conversation tree](#the-conversation-tree)
+- [The Bot interface](#the-bot-interface)
+- [Providers and models](#providers-and-models)
+- [Functional prompts](#functional-prompts)
+- [The CLI](#the-cli)
+- [Bots that manage their own context](#bots-that-manage-their-own-context)
+- [Architecture](#architecture)
+- [Documentation](#documentation)
 
-Branching also gives you parallelism for free. A common pattern is to spend a few turns building shared context, then split into several branches that each carry that context forward and do independent work at the same time. You will see this throughout the library, from the `branch` functional prompt to the agent's own `branch_self` tool.
+## Install
 
-The design is emergent. Every feature exists because it solved a real problem while building with the library. `respond()` hides the per-provider API differences. `save()` and `load()` came from getting tired of rebuilding context. `add_tools()` made tool creation trivial: you write a Python function, and that's the whole tool. Functional prompts captured the workflows that kept recurring. The CLI grew out of `bot.chat()` once interactions got complicated enough to need real commands.
+You need Python 3.12 or newer.
 
-## The main interface
+```bash
+pip install git+https://github.com/benbuzz790/bots.git
+```
 
-Almost everything you do runs through a `Bot` object, and a bot does four things: it responds, it uses tools, it saves and loads, and it copies itself. Once you know those four, you know the library.
+Set the API key for the provider you use:
 
-### Responding
+```bash
+export ANTHROPIC_API_KEY="..."   # Claude
+export OPENAI_API_KEY="..."      # GPT
+export GOOGLE_API_KEY="..."      # Gemini (GEMINI_API_KEY also works)
+```
 
-Create a bot and call `respond`. It sends your message, handles any tool use, and returns the final text.
+On Windows PowerShell, use `$env:ANTHROPIC_API_KEY = "..."`.
+
+The [Installation and Quick Start guide](docs/installation_quickstart.md) has the development setup and a longer tour.
+
+## Quick start
+
+```python
+from bots import AnthropicBot
+import bots.tools.code_tools as code_tools
+
+bot = AnthropicBot()                 # reads ANTHROPIC_API_KEY
+bot.add_tools(code_tools)            # the bot can now read and edit files
+print(bot.respond("Create a Flask app in app.py with a /health route."))
+bot.save("flask_helper.bot")         # keep the bot, its tools and the conversation
+```
+
+## The conversation tree
+
+Most libraries store a conversation as a list of messages. `bots` stores it as a tree. Each message is a node. A reply is a child of the message it answers. You can move to any node and continue from there.
+
+This gives you three things:
+
+- **A way back.** If an approach fails, go back to an earlier node and try another one. The failed attempt stays in the tree, but the model does not see it.
+- **Clean context.** The model sees only the path from the root to the current node. Other branches do not affect it.
+- **Parallel work.** Build shared context once, then start several branches from that point. Each branch has the shared context and does its own work.
+
+`bot.conversation` is the current node. Each node has `parent`, `replies` and `content`.
+
+## The Bot interface
+
+A bot does four things: it responds, it uses tools, it saves and loads, and it makes copies of itself.
+
+### Respond
+
+`respond` sends a message, runs any tools the model calls, and returns the final text.
 
 ```python
 from bots import AnthropicBot
 
 bot = AnthropicBot()
-answer = bot.respond("What's the time complexity of quicksort?")
-print(answer)
+answer = bot.respond("What is the time complexity of quicksort?")
 ```
 
-`AnthropicBot()` needs no arguments. It defaults to a current Claude model and reads your key from the `ANTHROPIC_API_KEY` environment variable, so the common case stays a single line. When you need control, the constructor takes it:
+The constructor has defaults for everything. Set only what you need:
 
 ```python
 from bots import AnthropicBot, Engines
@@ -38,49 +86,63 @@ from bots import AnthropicBot, Engines
 bot = AnthropicBot(
     model_engine=Engines.CLAUDE46_SONNET,
     max_tokens=8000,
-    temperature=0.2,
     name="reviewer",
+    autosave=False,
 )
 ```
 
-There are sibling classes for the other providers, `ChatGPT_Bot` for OpenAI and a Gemini bot for Google, and they share the same interface. Swapping providers means swapping the constructor; the rest of your code does not change.
+| Argument | Default | Meaning |
+|---|---|---|
+| `model_engine` | `Engines.CLAUDE_SONNET_LATEST` | The model to use. See [Providers and models](#providers-and-models). |
+| `max_tokens` | `32000` | Maximum length of one response. |
+| `temperature` | `0.3` | Randomness of the response. It is sent only if the model and the installed SDK accept it. Recent Claude models and version 2 of the `anthropic` SDK do not. |
+| `name` | `"Claude"` | Name of the bot. Used in file names. |
+| `autosave` | `True` | Save the bot to `quicksave.bot` in the current directory after each response. |
+| `api_key` | `None` | API key. If `None`, the bot reads the environment variable. |
 
-### Tools
+### Use tools
 
-A tool is a Python function. You hand the function to the bot, and the bot can call it. You do not write a JSON schema or a wrapper, and you do not register anything. The function's signature becomes the tool's parameters and its docstring becomes the description the model reads, so a clear docstring is the whole interface.
+A tool is a Python function. Give the function to the bot and the bot can call it. You do not write a schema.
+
+- The function signature becomes the tool parameters.
+- The docstring becomes the description that the model reads. Write it for the model: say what the tool does and when to use it.
+- The return value should be a string.
 
 ```python
 def get_stock_price(ticker: str) -> str:
     """Look up the latest closing price for a stock ticker.
 
-    Use when the user asks about a specific company's share price.
+    Use when the user asks about the share price of a company.
 
     Parameters:
-        ticker (str): The stock symbol, e.g. "AAPL".
+        ticker (str): The stock symbol, for example "AAPL".
 
     Returns:
-        str: A human-readable price, or an error message.
+        str: The price, or an error message.
     """
     ...
 
 bot.add_tools(get_stock_price)
-bot.respond("How much is Apple trading at?")  # the bot decides to call get_stock_price
+bot.respond("How much is Apple trading at?")   # the bot calls get_stock_price
 ```
 
-`add_tools` is deliberately forgiving about what you pass it. A single function, a list of functions, an imported module, or a path to a `.py` file all work, and you can mix them in one call. Passing a module adds every public function in it at once, which is how you equip a bot with a whole toolkit:
+`add_tools` accepts a function, a list of functions, a module, or the path to a `.py` file. You can mix these in one call. If you pass a module, the bot gets every public function that the module defines.
 
-```python
-import bots.tools.code_tools as code_tools
+The library includes these tool modules in `bots.tools`:
 
-bot.add_tools(code_tools)            # adds view(), view_dir(), patch_edit()
-bot.respond("Create a Flask app in app.py with a /health route")
-```
+| Module | Tools |
+|---|---|
+| `code_tools` | `view`, `view_dir`, `patch_edit` |
+| `python_edit` | `python_view`, `python_edit` (edit Python by class and function, not by line) |
+| `markdown_edit` | `markdown_view`, `markdown_edit` (edit Markdown by heading) |
+| `terminal_tools` | `execute_powershell` and encoding repair tools |
+| `python_execution_tool` | `execute_python` |
+| `web_tool` | `web_search` |
+| `self_tools` | `branch_self`, `subagent`, `add_tools`, `remove_context` |
 
-The library ships with tools for editing code, running terminal commands, browsing the web, and editing Python and Markdown reliably. They are ordinary modules, so you add them exactly the way you would add your own.
+### Save and load
 
-### Saving and loading
-
-Calling `save` writes the entire bot to a single `.bot` file: the whole conversation tree, every tool as hashed source code, and all the configuration. `load` brings it back exactly as it was. The file is self-contained and portable, so a bot you build on one machine runs on another with no extra setup.
+`save` writes the bot to one `.bot` file. The file contains the full conversation tree, the source code of every tool, and the settings. It does not contain your API key.
 
 ```python
 import bots
@@ -88,40 +150,76 @@ import bots
 bot.respond("Read every file in this repo and summarize the architecture.")
 bot.save("repo_expert.bot")
 
-# tomorrow, or on another machine
+# Later, or on another machine
 expert = bots.load("repo_expert.bot")
 expert.respond("Now write integration tests for the payment module.")
 ```
 
-This is what makes context reusable. You pay the cost of teaching a bot about your codebase once, save the result, and start every later session from that primed state instead of explaining everything again.
+A loaded bot continues from the node where it was saved, with its tools ready to use.
 
-### Copying
+Save a bot after it has learned something expensive, such as the layout of a codebase. Then start later sessions from that file.
 
-Multiplying a bot by an integer returns that many independent copies, each carrying the full configuration, tools, and conversation so far. This is how you fan one primed bot out into a fleet that works in parallel.
+One limit: a `.bot` file can hold only module-level values that can be serialized. A value that cannot be (an open connection, for example) is left out, or `save` raises a `ValueError` if the value is a list or dict that a tool reads. Create such values inside the tool function.
 
-```python
-team = expert * 5   # five independent clones, each already knows the repo
-```
+### Copy
 
-### Chatting
-
-For a quick back-and-forth in the terminal, `chat()` opens an interactive loop and shows you which tools the bot uses as it works. It's the fastest way to poke at a bot you just built.
+Multiply a bot by an integer to get that many independent copies. Each copy has the same settings, tools and conversation.
 
 ```python
-bot.chat()   # type your messages; "/exit" ends the session
+team = expert * 5   # five copies; each one already knows the repo
 ```
+
+### Chat
+
+`chat` starts an interactive loop in the terminal and shows each tool call. Type `/exit` to stop. For more control, use [the CLI](#the-cli).
+
+```python
+bot.chat()
+```
+
+## Providers and models
+
+Each provider has a bot class. All three classes have the same interface, so you change provider by changing the constructor.
+
+| Provider | Class | Import | Default model | Key variable |
+|---|---|---|---|---|
+| Anthropic | `AnthropicBot` | `from bots import AnthropicBot` | `CLAUDE_SONNET_LATEST` | `ANTHROPIC_API_KEY` |
+| OpenAI | `ChatGPT_Bot` | `from bots import ChatGPT_Bot` | `GPT41` | `OPENAI_API_KEY` |
+| Google | `GeminiBot` | `from bots.foundation.gemini_bots import GeminiBot` | `GEMINI25_FLASH` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` |
+
+Models are members of `Engines` (also available as `Model`), defined in [`bots/foundation/models.py`](bots/foundation/models.py). Each entry holds the model ID, the token limit and the prices.
+
+- **Latest shortcuts.** `CLAUDE_HAIKU_LATEST`, `CLAUDE_SONNET_LATEST` and `CLAUDE_OPUS_LATEST` are not model IDs. When you create a bot, the library asks the Anthropic API for the newest model in that family. This needs an API key and a network connection.
+- **Retired models.** If you ask for a model that the provider has retired, the library raises `ModelResolutionError` when you create the bot, not later when the API call fails.
 
 ## Functional prompts
 
-A single `respond` call is one turn. Real tasks take many turns in a definite shape: keep going until the work is done, walk through a fixed sequence of steps, or try several approaches side by side. Functional prompts are that shape, captured as composable functions. They separate *what* you want the bot to think about, which lives in your prompts, from *how* the turns are structured, which lives in the function. Because the structure is independent of the content, the same pattern works whether you're fixing bugs, writing prose, or analyzing data.
+One `respond` call is one turn. Most tasks need many turns in a known pattern: continue until the work is done, do steps in order, or try several approaches. A *functional prompt* is a function that runs one of these patterns. You supply the prompts; the function supplies the structure.
 
 ```python
 from bots.flows import functional_prompts as fp
 ```
 
-### The core loop: `prompt_while`
+A functional prompt returns two values: the responses, and the conversation nodes that hold them. `recombine` and `tree_of_thought` return one response and one node.
 
-The single most important pattern is `prompt_while`. It sends a prompt, then keeps prompting the bot to continue until a stop condition is satisfied. The default condition stops as soon as the bot answers without using a tool, which is exactly the agentic loop you want: the bot works, using tools turn after turn, and stops on its own once it has nothing left to do.
+| Function | Pattern |
+|---|---|
+| `prompt_while` | Send a prompt, then continue until a stop condition is true. |
+| `chain` | Send prompts in order in one conversation. |
+| `chain_while` | Like `chain`, but each step continues until its stop condition is true. |
+| `branch` | Start one branch per prompt from the current node. |
+| `branch_while` | Like `branch`, but each branch continues until its stop condition is true. |
+| `par_branch`, `par_branch_while` | The same as `branch` and `branch_while`, with the branches running at the same time. |
+| `recombine` | Merge the results of several branches into one answer. |
+| `tree_of_thought` | Branch, work on each branch, then recombine. |
+| `broadcast_to_leaves` | Send one prompt to every leaf of the tree. |
+| `par_dispatch` | Run one functional prompt on several bots at the same time. |
+
+### The agent loop: `prompt_while`
+
+`prompt_while` is the most important pattern. It sends your prompt. Then it sends `continue_prompt` again and again until `stop_condition` returns true.
+
+The default stop condition is `fp.conditions.tool_not_used`: stop when the bot answers without calling a tool. This is the usual agent loop. The bot works with its tools, and stops when it has nothing more to do.
 
 ```python
 responses, nodes = fp.prompt_while(
@@ -132,33 +230,33 @@ responses, nodes = fp.prompt_while(
 )
 ```
 
-The bot runs the tests, edits a file, runs them again, and continues on its own. Between each turn the loop simply says "ok" and lets it keep working. When it finally responds with a summary and no tool call, the loop ends. `prompt_while` returns the list of responses and the list of conversation nodes they live at, so you can inspect or navigate the result.
+Other built-in conditions are `tool_used`, `said_DONE`, `said_READY`, `error_in_response`, `no_new_tools_used` and `five_iterations`.
 
-### A sequence of steps: `chain` and `chain_while`
+### Steps in order: `chain` and `chain_while`
 
-When a task has a natural order, `chain` runs your prompts one after another in the same conversation, so each step builds on the last.
+`chain` sends each prompt after the previous one, in the same conversation.
 
 ```python
 responses, nodes = fp.chain(bot, [
     "Read the important .md files in this repo.",
-    "Run the test suite with a generous timeout.",
-    "Write a short report of what's failing and why.",
+    "Run the test suite.",
+    "Write a short report of what fails and why.",
 ])
 ```
 
-`chain_while` is the same idea, except each step gets to run its own agentic loop before moving on. It's a chain of thought where every link is allowed to do real work:
+With `chain_while`, each step runs its own agent loop before the next step starts.
 
 ```python
 responses, nodes = fp.chain_while(bot, [
-    "Check out the repo and read the key modules.",
+    "Read the key modules.",
     "Run the tests.",
-    "Open one issue per distinct failure.",
+    "Open one issue for each distinct failure.",
 ], stop_condition=fp.conditions.tool_not_used)
 ```
 
-### Trying approaches in parallel: `branch` and `par_branch_while`
+### Several approaches: `branch` and `par_branch_while`
 
-`branch` starts several independent conversations from the current point. Each branch sees the same shared context but develops on its own, so the approaches never contaminate each other.
+`branch` starts one conversation branch per prompt. Every branch starts with the same context. The branches do not see each other.
 
 ```python
 responses, nodes = fp.branch(bot, [
@@ -168,34 +266,34 @@ responses, nodes = fp.branch(bot, [
 ])
 ```
 
-`par_branch_while` does the same but runs the branches at once and lets each one loop until it's done. It's the fast way to apply the same kind of work across many targets:
+`par_branch_while` runs the branches at the same time, and each branch continues until it is done.
 
 ```python
 responses, nodes = fp.par_branch_while(bot, [
-    "Refactor auth.py until it's clean.",
-    "Refactor api.py until it's clean.",
-    "Refactor data.py until it's clean.",
+    "Refactor auth.py until it is clean.",
+    "Refactor api.py until it is clean.",
+    "Refactor data.py until it is clean.",
 ], stop_condition=fp.conditions.tool_not_used)
 ```
 
-These compose. You can chain several `prompt_while` calls, branch and then recombine the branches into one synthesized answer with `recombine`, or broadcast a single follow-up prompt to every leaf of the tree with `broadcast_to_leaves`. The [Functional Prompts Primer](docs/functional_prompt_primer.md) walks through the full set.
+You can combine these functions. The [Functional Prompts Primer](docs/functional_prompt_primer.md) describes all of them.
 
-### Functional prompting in earnest: twenty questions
+### Prompts and conditions are functions
 
-The `continue_prompt` and `stop_condition` arguments are not limited to fixed strings and the built-in conditions. They are just functions, which means the logic that drives the loop can be anything you can write in Python, including another bot. [`examples/20_questions.py`](examples/20_questions.py) uses this to turn `prompt_while` into a two-player game.
+`continue_prompt` can be a string or a function `(bot, iteration) -> str`. `stop_condition` is a function `(bot) -> bool`. Because they are ordinary functions, they can do anything, including calling another bot.
 
-One bot is the guesser. It asks a yes-or-no question each turn and tries to identify a secret word. The trick is the `continue_prompt`: instead of a canned "ok", it is a function that spins up a second, cheaper bot to act as the judge. The judge reads the guesser's latest question, answers it truthfully about the secret word, and that answer becomes the guesser's next prompt. The loop stops when the judge confirms the guess.
+[`examples/20_questions.py`](examples/20_questions.py) uses this to make a game with two bots. The first bot asks yes-or-no questions. The `continue_prompt` function creates a second, cheaper bot that knows the secret word and answers each question. That answer becomes the next prompt for the first bot.
 
 ```python
 from bots import AnthropicBot, Engines
 from bots.flows.functional_prompts import prompt_while
 
 word = input("Pick a thing: ")
-guesser = AnthropicBot(model_engine=Engines.CLAUDE46_SONNET, temperature=1.0)
+guesser = AnthropicBot(model_engine=Engines.CLAUDE46_SONNET, autosave=False)
 
 def judge(bot, iteration):
-    """Continue prompt: a fresh judge bot answers the guesser's latest question."""
-    arbiter = AnthropicBot(model_engine=Engines.CLAUDE45_HAIKU, max_tokens=12, temperature=0)
+    """Continue prompt: a new judge bot answers the guesser's latest question."""
+    arbiter = AnthropicBot(model_engine=Engines.CLAUDE45_HAIKU, max_tokens=12, autosave=False)
     question = bot.conversation.content
     return arbiter.respond(
         f"You are a 20-questions judge. The secret thing is '{word}'. "
@@ -206,7 +304,7 @@ def judge(bot, iteration):
 turns = 0
 
 def solved(bot):
-    """Stop condition: end when the judge confirms, with a safety cap on turns."""
+    """Stop condition: stop when the judge confirms the guess, or after 20 turns."""
     global turns
     turns += 1
     judges_answer = bot.conversation.parent.content if bot.conversation.parent else ""
@@ -220,61 +318,68 @@ prompt_while(
 )
 ```
 
-Nothing here is special-cased by the library. `prompt_while` runs its ordinary loop; you supplied a `continue_prompt` that happens to call a model and a `stop_condition` that reads the conversation tree. That is the whole point of functional prompts. Once the structure is a plain function argument, you can build a judge, a critic, a voting panel, or a negotiation between two agents out of the same small set of pieces.
+The library has no special support for this game. `prompt_while` runs its normal loop with the two functions you gave it. You can build a critic, a voting panel, or a negotiation between two bots in the same way.
 
 ## The CLI
 
-For interactive work, the CLI gives you a terminal much like Claude Code, with the conversation tree built in.
+The CLI is an interactive terminal session with a bot. The bot starts with tools to edit code, run commands and manage its own context.
 
 ```bash
-python -m bots.dev.cli
+python -m bots.dev
 ```
 
-The bot comes equipped with tools for editing code, running commands, and managing its own context. Beyond chatting, you navigate the tree directly: `/up`, `/down`, `/left`, and `/right` move between nodes, `/label` bookmarks a node so you can jump back to it, and `/leaf` lists the endpoints you've explored. `/auto` turns the current bot loose to work until it stops using tools, and `/fp` launches a wizard for running any functional prompt interactively. Run `/help` to see everything, and read the [CLI Primer](docs/CLI_PRIMER.md) for the full tour.
+Type a message to talk to the bot. Type a command that starts with `/` to control the session. Press Ctrl+C to interrupt the bot; the conversation stays usable.
 
-## Agents that manage their own context
+| Commands | Purpose |
+|---|---|
+| `/up`, `/down`, `/left`, `/right`, `/root` | Move through the conversation tree. |
+| `/label`, `/leaf`, `/lastfork`, `/nextfork` | Mark nodes and jump between them. |
+| `/auto` | Let the bot work until it stops calling tools. |
+| `/fp`, `/broadcast_fp`, `/combine_leaves` | Run functional prompts interactively. |
+| `/save`, `/load`, `/backup`, `/restore`, `/undo` | Save, load and recover the session. |
+| `/p`, `/s`, `/r`, `/d` | Load, save, list recent and delete stored prompts. |
+| `/models`, `/switch`, `/config`, `/add_tool` | Change the model, the settings and the tools. |
+| `/verbose`, `/quiet`, `/clear`, `/help`, `/exit` | Display and session control. |
 
-Because a bot can branch, copy, and save itself, you can hand those same abilities to the agent as tools and let it manage its own context. With the self-management tools loaded, a bot can split itself into parallel branches to tackle independent subtasks (`branch_self`), spin up a focused subagent for a contained job (`subagent`), add new tools to itself mid-task (`add_tools`), or prune parts of its history it no longer needs (`remove_context`). Giving an agent the boring job of managing its own context, rather than doing it for it, *appears to work* well in practice. See [`bots/tools/branch_self.md`](bots/tools/branch_self.md) for the details.
+`/help` lists every command. The [CLI Primer](docs/CLI_PRIMER.md) explains them.
 
-## Installation
+## Bots that manage their own context
 
-```bash
-pip install git+https://github.com/benbuzz790/bots.git
-```
+A bot can branch, copy and save itself. The `self_tools` module gives these abilities to the bot as tools, so the bot can manage its own context while it works:
 
-You'll need Python 3.12 or newer and an API key for whichever provider you use. Set it as an environment variable before you start:
+- `branch_self` — split into parallel branches, one for each independent subtask.
+- `subagent` — start a separate bot for a contained task and get its result.
+- `add_tools` — load more tools from a file during a task.
+- `remove_context` — remove parts of the history that are no longer needed.
 
-```bash
-export ANTHROPIC_API_KEY="..."   # or OPENAI_API_KEY, or GEMINI_API_KEY
-```
-
-The [Installation and Quick Start guide](docs/installation_quickstart.md) covers Windows and development setups and walks from a first response up to production workflows.
+In practice this appears to work well. See [`bots/tools/branch_self.md`](bots/tools/branch_self.md) for details.
 
 ## Architecture
 
-The library is three layers, each building on the one below it.
+The library has three layers. Each layer uses the layer below it.
 
-**Foundation** (`bots.foundation`) holds the core abstractions: the `Bot` class, the tool handler, and the conversation tree. It defines one provider-agnostic interface and implements it for Anthropic, OpenAI, and Gemini, which is why your code reads the same regardless of which model is behind it.
+| Layer | Package | Contents |
+|---|---|---|
+| Foundation | `bots.foundation` | The `Bot` class, the tool handler, the conversation tree, the model list, and one bot class per provider. |
+| Flows | `bots.flows` | The functional prompts, with their conditions and recombinators. |
+| Development | `bots.dev` | The CLI and the decorators. |
 
-**Flows** (`bots.flows`) is the functional prompts: `chain`, `branch`, `prompt_while`, and the rest, plus the conditions and recombinators that control them.
-
-**Development** (`bots.dev`) is the CLI and the interactive tooling built on top of the first two layers.
+Tools are in `bots.tools`. Tracing, metrics and cost tracking are in `bots.observability`.
 
 ## Documentation
 
-- [Installation and Quick Start](docs/installation_quickstart.md) — setup and a graded tour from basic to advanced
-- [CLI Primer](docs/CLI_PRIMER.md) — every command and the workflows they enable
-- [Functional Prompts Primer](docs/functional_prompt_primer.md) — the patterns in depth, with recipes
-- [Tool Handling](docs/tool_handling.md) — how tools are serialized and restored
-- [Python Edit Tool](bots/tools/python_edit.md) — reliable, structure-aware Python editing
-- [Branch Self Tool](bots/tools/branch_self.md) — how a bot branches itself
-- [Observability Setup](docs/observability/SETUP.md), [Cost Tracking](docs/observability/COST_TRACKING.md), and [Callbacks](docs/observability/CALLBACKS.md) — metrics, tracing, and hooks
+- [Installation and Quick Start](docs/installation_quickstart.md) — setup and a tour from basic to advanced use
+- [CLI Primer](docs/CLI_PRIMER.md) — every command
+- [Functional Prompts Primer](docs/functional_prompt_primer.md) — every pattern, with examples
+- [Tool Handling](docs/tool_handling.md) — how tools are saved and restored
+- [Python Edit Tool](bots/tools/python_edit.md) and [Branch Self Tool](bots/tools/branch_self.md)
+- [Observability Setup](docs/observability/SETUP.md), [Cost Tracking](docs/observability/COST_TRACKING.md) and [Callbacks](docs/observability/CALLBACKS.md)
+- [Architecture Review, December 2026](docs/ARCHITECTURE_REVIEW_2026-12.md) — known weaknesses and proposed changes
 - [Contributing Guide](CONTRIBUTING.md) and [Testing Guide](tests/TESTING.md)
+- [Changelog](CHANGELOG.md)
 
-## License
+## Status and license
 
-MIT. See [LICENSE.txt](LICENSE.txt).
+`bots` is under active development. People use it for real work, but interfaces can change.
 
-## Status
-
-`bots` is under active development. It's used for real work today, but expect rough edges and changes as it evolves.
+MIT license. See [LICENSE.txt](LICENSE.txt).

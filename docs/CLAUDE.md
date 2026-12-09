@@ -26,17 +26,27 @@ python -m bots.dev.remove_boms
 
 - Run linters without output truncation and exactly as shown above
 
+### 0.5 Running tests
+
+```powershell
+python -m pytest tests -m "not api and not installation"
+```
+
+`pytest.ini` runs tests in parallel. Add `-n0` to run them in one process. Tests marked `api` call real providers and need API keys; CI runs them too. Tests marked `installation` build virtual environments and need `-n0`.
+
 ### 1. Running PRs
 
 ```powershell
 gh pr checks <PR_NUMBER>
 gh run view <RUN_ID> --log-failed
 gh run view <RUN_ID> --log | Select-String -Pattern "error|FAILED|would reformat|AssertionError|E[0-9]{3}|F[0-9]{3}" -Context x,y
+gh api repos/<OWNER>/<REPO>/actions/jobs/<JOB_ID>/logs
 gh pr comment <PR_NUMBER> --body "## Update:..."
 
 ```
 
 **Tip:** Get the RUN_ID from the URL in gh pr checks output.
+**Tip:** If `--log-failed` prints nothing, fetch the job log with the `gh api` command above. The JOB_ID is also in the URL.
 **Please:** Always submit an update comment.
 
 ---
@@ -54,15 +64,17 @@ This tool extracts the "🤖 Prompt for AI Agents" sections from the most recent
 
 ---
 
-### Issue: Version Mismatch
+### Linter Versions
 
-The CI workflow (`.github/workflows/pr-checks.yml` line 117) installs linters without version pinning:
+`black` and `isort` are pinned to exact versions, because a different version formats code differently:
 
-```yaml
-pip install black isort flake8 mypy
-```
+- `requirements-dev.txt`: `black==26.12.0`, `isort==9.0.2`
+- `.pre-commit-config.yaml`: the same versions
+- `.github/workflows/fast-checks.yml` and `main.yml`: the same versions
+- `.github/workflows/pr-checks.yml` installs from `requirements-dev.txt`
 
-This can cause CI to detect issues that local linters miss due to version differences.
-Regularly update local linters to match CI: `pip install --upgrade black isort flake8`
+If CI reports formatting that your local run does not, install the pinned versions: `pip install -r requirements-dev.txt`. When you change a pin, change it in every file in this list.
+
+`flake8` is pinned only in `.pre-commit-config.yaml`. `mypy` is not pinned.
 
 ---

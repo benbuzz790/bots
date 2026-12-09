@@ -4,6 +4,8 @@ We welcome contributions to the bots project! Here are some guidelines to help y
 
 ## Development Setup
 
+You need Python 3.12 or newer.
+
 ### 1. Install Dependencies
 
 ```bash
@@ -12,7 +14,7 @@ pip install -r requirements.txt
 # Install development dependencies (formatters, linters, test tools)
 pip install -r requirements-dev.txt
 # Install the package in editable mode
-pip install -e .[dev]
+pip install -e .
 ```
 
 Or use the Makefile (Linux/Mac) or make.ps1 (Windows):
@@ -21,6 +23,8 @@ Or use the Makefile (Linux/Mac) or make.ps1 (Windows):
 make install-dev    # Linux/Mac
 .\make.ps1 install-dev  # Windows
 ```
+
+`requirements-dev.txt` pins black (26.12.0) and isort (9.0.2) to the versions CI uses. A different version formats code differently, so install from this file rather than installing the formatters yourself.
 
 ### 2. Set Up Pre-commit Hooks (Recommended)
 
@@ -33,29 +37,58 @@ pre-commit install
 pre-commit run --all-files
 ```
 
-This ensures your code matches CI requirements before you push.
+The hooks run black, isort, autoflake, and flake8, fix whitespace and line endings, remove BOMs, repair mojibake, validate the model registry, and reinstall the package in editable mode.
+
+Two things to expect:
+
+- When a hook changes a file, the commit stops. Stage the changes and commit again.
+- The model registry hook compares `bots/foundation/models.py` with the Anthropic models API. It needs `ANTHROPIC_API_KEY` and a network connection. Without them it prints a warning and lets the commit through.
 
 ## Development Commands
 
-We provide a `Makefile` with common development tasks:
+We provide a `Makefile` (and `make.ps1` with the same targets for Windows):
 
 ```bash
-make help           # Linux/Mac
-.\make.ps1 help      # Windows         # Show all available commands
+make help         # Show all available commands
 make format       # Format code (black, isort, markdownlint, remove BOMs)
-make check        # Check formatting (what CI runs)
-make lint         # Run all linters
-make test         # Run tests with coverage
-make test-fast    # Run tests in parallel
+make check        # Check formatting (black, isort, flake8, markdownlint)
+make lint         # Same as make check
+make test         # Run all tests with coverage
+make test-fast    # Run all tests, stop after 10 failures
 make clean        # Remove temporary files
 ```
 
-**Before pushing, always run:**
+`make format` and `make check` call `markdownlint`, which is a Node tool and is not installed by the Python requirements (`npm install -g markdownlint-cli`).
+
+### Running tests
+
+`make test` runs everything, including the tests that call real provider APIs. Those need API keys and cost a little money. Most of the time you want the tests that need neither:
+
+```bash
+pytest tests -m "not api and not installation"
+```
+
+Other useful selections:
+
+```bash
+# Tests that call the real APIs (set ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY)
+pytest tests -m "api and not installation"
+
+# One file, in a single process
+pytest tests/unit/test_models.py -n0
+
+# The installation tests (slow; they build fresh virtual environments)
+pytest tests/test_install_in_fresh_environment.py -n0
+```
+
+`pytest.ini` runs tests in parallel by default. Add `-n0` to run them in one process, which makes failures easier to read. Mark a new test that makes a real API call with `@pytest.mark.api`.
+
+**Before pushing, run:**
 
 ```bash
 make format
 make check
-make test
+pytest tests -m "not api and not installation"
 ```
 
 ## Reporting Issues
@@ -75,14 +108,7 @@ All changes to the `main` branch must go through a pull request (PR) process wit
    ```
 
 2. **Make your changes** (keep them small and focused - follow YAGNI and KISS principles)
-3. **Format and test locally:**
-
-   ```bash
-   make format
-   make check
-   make test
-   ```
-
+3. **Format and test locally** (see "Before pushing" above)
 4. **Commit and push:**
 
    ```bash
@@ -93,13 +119,13 @@ All changes to the `main` branch must go through a pull request (PR) process wit
 
 5. **Create Pull Request on GitHub** - Fill out the PR template
 6. **Wait for automated checks:**
-   - Tests must pass
-   - Code coverage must meet threshold (50%)
-   - Linting must pass (black, isort, flake8, markdownlint)
-   - Security scan must pass
+   - **Fast Checks** (linting and the unit tests that need no network) must pass. This is the only check that blocks a merge.
+   - **PR Checks** run the full suite with coverage (threshold 50%), black, isort, flake8, and a Bandit security scan. They do not block a merge, but a failure there needs an explanation.
    - CodeRabbit AI will review your code
 7. **Address feedback:**
    - Fix any failing checks
    - Respond to CodeRabbit suggestions
    - Make requested changes from human reviewers
-8. **Merge:** Once approved and all checks pass, a maintainer will merge your PR
+8. **Merge:** Once approved and the required check passes, a maintainer will merge your PR
+
+See [docs/CI_STRATEGY.md](docs/CI_STRATEGY.md) for what each workflow runs.

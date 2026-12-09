@@ -46,7 +46,7 @@ The bots framework provides comprehensive metrics through OpenTelemetry that can
 - API call volumes
 - Token consumption trends
 - Tool usage patterns
-- Conversation metrics
+- Cost and call volume per model
 
 ### Available Metrics
 
@@ -54,16 +54,21 @@ The bots framework exposes 11 OpenTelemetry metrics:
 
 **Performance Metrics (Histograms):**
 
-- `bot.response_time` - Total time for bot.respond()
 - `bot.api_call_duration` - Time spent in API calls
 - `bot.tool_execution_duration` - Time executing tools
-- `bot.message_building_duration` - Time building messages
+- `bot.response_time` - Total time for bot.respond() (see note)
+- `bot.message_building_duration` - Time building messages (see note)
+
+> **Note:** the built-in bots do not record `bot.response_time` or
+> `bot.message_building_duration`. These two metrics have data only if your own code calls
+> `metrics.record_response_time()` or `metrics.record_message_building()`. For latency, use
+> `bot.api_call_duration`. The Performance Dashboard below does so.
 
 **Usage Metrics (Counters):**
 
 - `bot.api_calls_total` - Count of API calls
 - `bot.tool_calls_total` - Count of tool executions
-- `bot.tokens_used` - Token usage (input/output)
+- `bot.tokens_used` - Token usage (input/output/cached)
 
 **Cost Metrics:**
 
@@ -77,15 +82,19 @@ The bots framework exposes 11 OpenTelemetry metrics:
 
 ### Metric Attributes
 
-All metrics include relevant attributes for filtering and grouping:
+Each metric carries the attributes that apply to it:
 
 - `provider` - LLM provider (anthropic, openai, google)
-- `model` - Model name (e.g., claude-3-5-sonnet-latest)
-- `tool_name` - Name of tool being executed
-- `token_type` - Type of tokens (input, output)
-- `status` - Operation status (success, error, timeout)
-- `error_type` - Exception class name
-- `success` - Boolean success indicator
+- `model` - Model ID (e.g., claude-sonnet-4-6)
+- `tool_name` - Name of the tool (tool metrics only)
+- `token_type` - `input`, `output` or `cached` (`bot.tokens_used` only). For Anthropic, `input` is the uncached part of the prompt and `cached` is cache reads plus cache writes.
+- `status` - `success` or `error` (API call metrics)
+- `error_type` - Exception class name (error and tool-failure metrics)
+- `operation` - Operation that failed (`bot.errors_total`)
+- `success` - `"true"` or `"false"` (tool metrics)
+- `bot_id` - Present only when your code passes `bot_id` to the `record_*` functions; the built-in bots do not
+
+Prometheus replaces the dots in metric names with underscores: `bot.api_calls_total` becomes `bot_api_calls_total`.
 
 ---
 
@@ -95,18 +104,18 @@ Before setting up dashboards, ensure you have:
 
 **1. Metrics Collection Enabled**
 
-```bash
-export BOTS_OTEL_TRACING_ENABLED=true
-export BOTS_OTEL_METRICS_ENABLED=true
-```
+Metrics are on by default. They are off only if `OTEL_SDK_DISABLED=true` or `BOTS_OTEL_METRICS_ENABLED=false` is set.
 
 **2. Metrics Exporter Configured**
 
-Choose one of:
+The default metrics exporter is `none`: metrics are counted in the process but not sent anywhere. For dashboards, set:
 
-- **Prometheus** (recommended for self-hosted)
-- **OTLP** (recommended for cloud providers)
-- **Console** (development only)
+```bash
+export BOTS_OTEL_METRICS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
+```
+
+and install the exporter package (`pip install opentelemetry-exporter-otlp-proto-grpc`). The framework sends metrics by OTLP only; an OpenTelemetry Collector then exposes them to Prometheus, as shown below. There is no direct Prometheus exporter. See [SETUP.md](SETUP.md) for all settings.
 
 **3. Required Software**
 
@@ -210,19 +219,22 @@ processors:
 exporters:
   prometheus:
     endpoint: "0.0.0.0:8889"
-    namespace: bots
+    # Keep the metric names as the framework defines them (bot_api_call_duration_bucket,
+    # bot_cost_total_usd, ...). Without this, the collector appends unit suffixes such as
+    # _seconds and _total, and the queries in this guide will not match.
+    add_metric_suffixes: false
     const_labels:
       service: bots-framework
 
-  logging:
-    loglevel: debug
+  debug:
+    verbosity: detailed
 
 service:
   pipelines:
     metrics:
       receivers: [otlp]
       processors: [batch]
-      exporters: [prometheus, logging]
+      exporters: [prometheus, debug]
 ```
 
 **4. Start the stack:**
@@ -315,13 +327,9 @@ You should see: "Data source is working"
 **Set environment variables:**
 
 ```bash
-# Enable metrics
-export BOTS_OTEL_TRACING_ENABLED=true
-export BOTS_OTEL_METRICS_ENABLED=true
-
-# Use OTLP exporter
-export BOTS_OTEL_EXPORTER_TYPE=otlp
-export BOTS_OTEL_OTLP_ENDPOINT=http://localhost:4317
+# Send metrics to the collector by OTLP (set these before Python starts)
+export BOTS_OTEL_METRICS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
 ```
 
 **Run your bot:**
@@ -337,7 +345,7 @@ response = bot.respond("Hello!")
 
 1. Open <http://localhost:9090>
 2. Go to Graph tab
-3. Enter query: `bots_bot_api_calls_total`
+3. Enter query: `bot_api_calls_total`
 4. Click Execute
 
 You should see your metrics!
@@ -390,6 +398,8 @@ This section provides ready-to-use PromQL queries for all metrics in the bots fr
 ### Performance Metrics (Histograms)
 
 #### 1. Response Time (bot.response_time)
+
+> The built-in bots do not record this metric (see [Available Metrics](#available-metrics)). These queries return data only if your code calls `metrics.record_response_time()`. Otherwise use the API call duration queries in the next section.
 
 **Average response time by provider:**
 
@@ -508,6 +518,8 @@ rate(bot_tool_execution_duration_sum{success="false"}[5m]) / rate(bot_tool_execu
 
 #### 4. Message Building Duration (bot.message_building_duration)
 
+> The built-in bots do not record this metric. These queries return data only if your code calls `metrics.record_message_building()`.
+
 **Average message building time:**
 
 ```promql
@@ -622,6 +634,12 @@ rate(bot_tokens_used{token_type="input"}[5m])
 
 ```promql
 rate(bot_tokens_used{token_type="output"}[5m])
+```
+
+**Cached tokens per second (cache reads and writes):**
+
+```promql
+rate(bot_tokens_used{token_type="cached"}[5m])
 ```
 
 **Tokens by provider:**
@@ -940,7 +958,7 @@ The Performance Dashboard provides real-time monitoring of bot response times, A
 
 #### 1. Response Time (p50, p95, p99)
 
-Tracks response time percentiles across all providers and models.
+Tracks API call duration percentiles across all providers and models. The panels use `bot_api_call_duration`, because the built-in bots do not record `bot_response_time`.
 
 **Alert Configuration:**
 
@@ -952,13 +970,13 @@ Tracks response time percentiles across all providers and models.
 
 ```promql
 # p50
-histogram_quantile(0.50, sum(rate(bot_response_time_bucket[5m])) by (le, provider, model))
+histogram_quantile(0.50, sum(rate(bot_api_call_duration_bucket[5m])) by (le, provider, model))
 
 # p95
-histogram_quantile(0.95, sum(rate(bot_response_time_bucket[5m])) by (le, provider, model))
+histogram_quantile(0.95, sum(rate(bot_api_call_duration_bucket[5m])) by (le, provider, model))
 
 # p99
-histogram_quantile(0.99, sum(rate(bot_response_time_bucket[5m])) by (le, provider, model))
+histogram_quantile(0.99, sum(rate(bot_api_call_duration_bucket[5m])) by (le, provider, model))
 ```
 
 **Interpretation:**
@@ -1002,7 +1020,7 @@ topk(10, histogram_quantile(0.95, sum(rate(bot_tool_execution_duration_bucket[5m
 
 #### 4. Message Building Duration
 
-Tracks time spent constructing messages before API calls.
+Tracks time spent constructing messages before API calls. This panel stays empty unless your code calls `metrics.record_message_building()`; the built-in bots do not.
 
 **PromQL Query:**
 
@@ -1023,7 +1041,7 @@ Single-stat panel showing average response time per model.
 **PromQL Query:**
 
 ```promql
-avg(rate(bot_response_time_sum[5m]) / rate(bot_response_time_count[5m])) by (model)
+avg(rate(bot_api_call_duration_sum[5m]) / rate(bot_api_call_duration_count[5m])) by (model)
 ```
 
 **Color Thresholds:**
@@ -1065,7 +1083,7 @@ Visualizes response time distribution over time.
 **PromQL Query:**
 
 ```promql
-sum(rate(bot_response_time_bucket[5m])) by (le)
+sum(rate(bot_api_call_duration_bucket[5m])) by (le)
 ```
 
 **Interpretation:**
@@ -1080,7 +1098,7 @@ sum(rate(bot_response_time_bucket[5m])) by (le)
 
 ```yaml
 alert: HighResponseTime
-expr: histogram_quantile(0.99, sum(rate(bot_response_time_bucket[5m])) by (le)) > 5
+expr: histogram_quantile(0.99, sum(rate(bot_api_call_duration_bucket[5m])) by (le)) > 5
 for: 5m
 labels:
   severity: critical
@@ -1164,17 +1182,17 @@ label_values(bot_api_calls_total{provider=~"$provider"}, model)
         "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
         "targets": [
           {
-            "expr": "histogram_quantile(0.50, sum(rate(bot_response_time_bucket[5m])) by (le, provider, model))",
+            "expr": "histogram_quantile(0.50, sum(rate(bot_api_call_duration_bucket[5m])) by (le, provider, model))",
             "legendFormat": "p50 - {{provider}}/{{model}}",
             "refId": "A"
           },
           {
-            "expr": "histogram_quantile(0.95, sum(rate(bot_response_time_bucket[5m])) by (le, provider, model))",
+            "expr": "histogram_quantile(0.95, sum(rate(bot_api_call_duration_bucket[5m])) by (le, provider, model))",
             "legendFormat": "p95 - {{provider}}/{{model}}",
             "refId": "B"
           },
           {
-            "expr": "histogram_quantile(0.99, sum(rate(bot_response_time_bucket[5m])) by (le, provider, model))",
+            "expr": "histogram_quantile(0.99, sum(rate(bot_api_call_duration_bucket[5m])) by (le, provider, model))",
             "legendFormat": "p99 - {{provider}}/{{model}}",
             "refId": "C"
           }
@@ -1259,7 +1277,7 @@ label_values(bot_api_calls_total{provider=~"$provider"}, model)
         "gridPos": {"h": 4, "w": 6, "x": 0, "y": 16},
         "targets": [
           {
-            "expr": "avg(rate(bot_response_time_sum[5m]) / rate(bot_response_time_count[5m])) by (model)",
+            "expr": "avg(rate(bot_api_call_duration_sum[5m]) / rate(bot_api_call_duration_count[5m])) by (model)",
             "legendFormat": "{{model}}",
             "refId": "A"
           }
@@ -1335,7 +1353,7 @@ label_values(bot_api_calls_total{provider=~"$provider"}, model)
         "gridPos": {"h": 8, "w": 24, "x": 0, "y": 20},
         "targets": [
           {
-            "expr": "sum(rate(bot_response_time_bucket[5m])) by (le)",
+            "expr": "sum(rate(bot_api_call_duration_bucket[5m])) by (le)",
             "format": "heatmap",
             "legendFormat": "{{le}}",
             "refId": "A"
@@ -1822,14 +1840,14 @@ annotations:
 
 **No cost data showing?**
 
-1. Verify metrics are enabled: `BOTS_OTEL_METRICS_ENABLED=true`
+1. Verify metrics are exported: `BOTS_OTEL_METRICS_EXPORTER=otlp`, and neither `OTEL_SDK_DISABLED=true` nor `BOTS_OTEL_METRICS_ENABLED=false` is set
 2. Check bot is recording costs: Look for `bot_cost_total_usd` metric
 3. Verify time range includes data
 4. Check Prometheus is scraping metrics
 
 **Cost seems incorrect?**
 
-1. Verify pricing data is up to date (see COST_TRACKING.md)
+1. Verify pricing data is up to date (prices live in `bots/foundation/models.py`; see COST_TRACKING.md)
 2. Check token counts in API responses
 3. Verify cache discount calculations
 4. Compare with provider billing dashboard
@@ -2376,6 +2394,6 @@ This dashboard guide provides everything you need to visualize and monitor the b
 
 ---
 
-**Last Updated:** October 2025
-**Version:** 1.0
+**Last Updated:** December 2026
+**Version:** 1.1
 **Maintainer:** Bots Framework Team

@@ -1,6 +1,6 @@
 # Cost Tracking Guide
 
-Complete guide for tracking and optimizing LLM API costs using the bots framework.
+How the bots framework calculates the cost of LLM API calls, and how to read and reduce that cost.
 
 ## Table of Contents
 
@@ -10,6 +10,7 @@ Complete guide for tracking and optimizing LLM API costs using the bots framewor
 - [Tracking Costs](#tracking-costs)
 - [Querying Cost Metrics](#querying-cost-metrics)
 - [Dashboard Setup](#dashboard-setup)
+- [Cost Analysis Queries](#cost-analysis-queries)
 - [Cost Optimization](#cost-optimization)
 - [Provider-Specific Details](#provider-specific-details)
 
@@ -17,20 +18,17 @@ Complete guide for tracking and optimizing LLM API costs using the bots framewor
 
 ## Overview
 
-The bots framework includes built-in cost tracking for all LLM API calls. Costs are calculated based on:
+Every API call that a bot makes is priced when the response arrives. The cost depends on:
 
-- **Token usage** (input and output tokens)
-- **Model pricing** (per million tokens)
-- **Special features** (caching, batch API)
+- **Token usage** (input, output, cache reads and cache writes)
+- **Model pricing** (USD per million tokens, from `bots/foundation/models.py`)
+- **Prompt size**, for models with a long-context price tier
 - **Provider** (Anthropic, OpenAI, Google)
 
-**Key Features:**
+The result is recorded in two places:
 
-- ✅ Automatic cost calculation for every API call
-- ✅ Real-time cost metrics via OpenTelemetry
-- ✅ Support for caching discounts (up to 90% savings)
-- ✅ Support for batch API discounts (50% savings)
-- ✅ Accurate pricing data (updated October 2025)
+- In the process, where `metrics.get_total_cost()` reads it. This always works while metrics are enabled.
+- In the OpenTelemetry metrics `bot.cost_usd` and `bot.cost_total_usd`, which are exported if you set a metrics exporter. See [SETUP.md](SETUP.md).
 
 ---
 
@@ -39,58 +37,108 @@ The bots framework includes built-in cost tracking for all LLM API calls. Costs 
 ### Basic Formula
 
 ```
-cost = (input_tokens / 1_000_000) * input_price + 
-       (output_tokens / 1_000_000) * output_price
+cost = (input_tokens  / 1_000_000) * input_price +
+       (output_tokens / 1_000_000) * output_price +
+       cache_cost
 ```
 
-### Cache Discounts by Provider
+`input_tokens` is the uncached part of the prompt. Cached tokens are priced separately.
 
-| Provider | Cache Discount | Savings |
-|----------|---------------|---------||
-| Anthropic | 90% | $3.00 → $0.30 per 1M tokens |
-| OpenAI | 50% | $3.00 → $1.50 per 1M tokens |
-| Google | 75% | $1.25 → $0.31 per 1M tokens |
+### Cache Pricing
 
-### Batch API Discounts
+```
+cache_cost = (cache_read_tokens     / 1_000_000) * input_price * (1 - cache_discount) +
+             (cache_creation_tokens / 1_000_000) * input_price * cache_creation_premium
+```
 
-All providers offer 50% discount for batch API usage.
+| Provider | Cache read discount | Cache write premium | Example (input at $3.00 per 1M) |
+|----------|--------------------|---------------------|---------------------------------|
+| Anthropic | 90% | 1.25x | read $0.30, write $3.75 per 1M |
+| OpenAI | 50% | none | read $1.50 per 1M |
+| Google | 75% | none | read $0.75 per 1M |
+
+A cache read is cheaper than normal input. A cache write is more expensive on Anthropic, so caching pays off from the second request.
+
+### Long-Context Tier
+
+Some models cost more when the prompt is large. For these models, the whole call (input, output and cache tokens) is priced at the higher rates when the prompt is larger than the threshold.
+
+The prompt size is `input_tokens + cache_read_tokens + cache_creation_tokens`. Cached tokens count toward the threshold, because the threshold is about the size of the prompt, not about what you pay for it.
+
+Claude Haiku 5.5 is the one model with a tier at present:
+
+| Prompt size | Input | Output |
+|-------------|-------|--------|
+| Up to 100,000 tokens | $0.10 | $0.50 |
+| More than 100,000 tokens | $0.50 | $2.50 |
+
+```python
+from bots.observability.cost_calculator import calculate_cost
+
+calculate_cost("anthropic", "claude-haiku-5-5", input_tokens=80_000, output_tokens=2_000)
+# 0.009  (lower tier)
+
+calculate_cost("anthropic", "claude-haiku-5-5", input_tokens=120_000, output_tokens=2_000)
+# 0.065  (higher tier)
+
+calculate_cost("anthropic", "claude-haiku-5-5", input_tokens=10_000, output_tokens=2_000,
+               cache_read_tokens=110_000)
+# 0.0155 (higher tier: the prompt is 120,000 tokens, although most of it is cached)
+```
+
+### Batch API Discount
+
+`calculate_cost(..., is_batch=True)` halves the total. The bots do not use a batch API, so this applies only to costs that you calculate yourself.
 
 ---
 
 ## Pricing Data
 
-### Current Pricing (as of October 2025)
+Prices are stored on the `Model` enum in `bots/foundation/models.py` (also exported as `Engines`). That file is the single source of truth; the tables below are a snapshot from December 2026. Check the code for current values:
 
-All prices are per 1 million tokens.
+```python
+from bots.observability.cost_calculator import get_pricing_info
 
-#### Anthropic (Claude)
+get_pricing_info("anthropic", "claude-sonnet-4-6")
+# {'provider': 'anthropic', ..., 'cost_input': 3.0, 'cost_output': 15.0}
+```
 
-| Model | Input | Output | Cache Discount |
-|-------|-------|--------|----------------|
-| claude-3-5-sonnet-latest | $3.00 | $15.00 | 90% |
-| claude-3-5-haiku-latest | $0.80 | $4.00 | 90% |
-| claude-opus-4-latest | $20.00 | $80.00 | 90% |
-| claude-sonnet-4-latest | $5.00 | $25.00 | 90% |
+All prices are USD per 1 million tokens.
 
-#### OpenAI (GPT)
+### Anthropic (Claude)
 
-| Model | Input | Output | Cache Discount |
-|-------|-------|--------|----------------|
-| gpt-4o | $3.00 | $10.00 | 50% |
-| gpt-4o-mini | $0.15 | $0.60 | 50% |
-| gpt-4-turbo | $10.00 | $30.00 | 50% |
-| gpt-4 | $30.00 | $60.00 | 50% |
-| gpt-3.5-turbo | $0.50 | $1.50 | 50% |
+| Model | Input | Output |
+|-------|-------|--------|
+| claude-haiku-5-5 | $0.10 ($0.50 above 100K) | $0.50 ($2.50 above 100K) |
+| claude-sonnet-5-5 | $2.00 | $10.00 |
+| claude-opus-5-5 | $4.00 | $20.00 |
+| claude-sonnet-5 | $2.00 | $10.00 |
+| claude-opus-5 | $5.00 | $25.00 |
+| claude-opus-4-8, claude-opus-4-7, claude-opus-4-6 | $5.00 | $25.00 |
+| claude-sonnet-4-6 | $3.00 | $15.00 |
+| claude-opus-4-5-20251101 | $5.00 | $25.00 |
+| claude-haiku-4-5-20251001 | $1.00 | $5.00 |
 
-#### Google (Gemini)
+### OpenAI (GPT)
 
-| Model | Input | Output | Cache Discount |
-|-------|-------|--------|----------------|
-| gemini-2.5-pro | $1.25 | $10.00 | 75% |
-| gemini-2.5-flash | $0.30 | $2.50 | 75% |
-| gemini-2.0-flash | $0.15 | $0.60 | 75% |
-| gemini-1.5-pro | $1.25 | $10.00 | 75% |
-| gemini-1.5-flash | $0.30 | $2.50 | 75% |
+| Model | Input | Output |
+|-------|-------|--------|
+| gpt-5.2-instant, gpt-5.2-thinking, gpt-5.2-pro | $1.75 | $14.00 |
+| gpt-4.1 | $2.00 | $8.00 |
+| gpt-4o | $2.50 | $10.00 |
+| gpt-4o-mini | $0.15 | $0.60 |
+
+### Google (Gemini)
+
+| Model | Input | Output |
+|-------|-------|--------|
+| gemini-3-pro-preview | $2.00 | $12.00 |
+| gemini-3-flash-preview | $0.50 | $3.00 |
+| gemini-2.5-pro | $1.25 | $10.00 |
+| gemini-2.5-flash | $0.15 | $0.60 |
+| gemini-2.5-flash-lite | $0.10 | $0.40 |
+
+Retired models keep their prices in the registry, so old usage can still be priced. A bot cannot be created with a retired model.
 
 ---
 
@@ -98,16 +146,39 @@ All prices are per 1 million tokens.
 
 ### Automatic Tracking
 
-Costs are automatically tracked when observability is enabled:
+Costs are tracked automatically while metrics are enabled (the default):
 
 ```python
-from bots import AnthropicBot
+import time
 
-# Costs tracked automatically
+from bots import AnthropicBot
+from bots.observability import metrics
+
+session_start = time.time()
+
 bot = AnthropicBot()
-response = bot.respond("Write a short story")
-# Cost metrics recorded to OpenTelemetry
+bot.respond("Write a short story")
+
+print(f"Cost so far: ${metrics.get_total_cost(session_start):.4f}")
+print(metrics.get_total_tokens(session_start))
+# {'input': ..., 'output': ..., 'cached': ..., 'total': ...}
 ```
+
+`get_total_cost(t)` and `get_total_tokens(t)` add up everything recorded after the timestamp `t`, for all bots in the process. The history starts empty in each new Python process.
+
+For Anthropic, `input` is the uncached part of the prompt, and `cached` is cache reads plus cache writes. The three numbers do not overlap.
+
+To attribute cost to individual bots, see [Per-Bot Tracking](../observability_per_bot_tracking.md).
+
+### What Each Bot Records
+
+| Bot | Tokens | Cost |
+|-----|--------|------|
+| `AnthropicBot` | input, output, cached | Includes cache read discount, cache write premium and the long-context tier |
+| `ChatGPT_Bot` | input, output | All prompt tokens at the normal input price. Cached-input discounts are not applied. |
+| `GeminiBot` | input, output | All prompt tokens at the normal input price. Cached-input discounts are not applied. |
+
+For OpenAI and Gemini, the recorded cost can therefore be higher than the bill when the provider caches part of the prompt.
 
 ### Manual Cost Calculation
 
@@ -116,13 +187,31 @@ from bots.observability.cost_calculator import calculate_cost
 
 cost = calculate_cost(
     provider="anthropic",
-    model="claude-3-5-sonnet-latest",
+    model="claude-sonnet-4-6",
     input_tokens=10_000,
-    output_tokens=5_000
+    output_tokens=5_000,
 )
 print(f"Estimated cost: ${cost:.4f}")
 # Output: Estimated cost: $0.1050
 ```
+
+With cache tokens:
+
+```python
+cost = calculate_cost(
+    provider="anthropic",
+    model="claude-sonnet-4-6",
+    input_tokens=1_000,           # uncached input
+    output_tokens=500,
+    cache_creation_tokens=2_000,  # written to the cache
+    cache_read_tokens=8_000,      # read from the cache
+)
+# 0.0204
+```
+
+`calculate_cost` raises `ValueError` for an unknown provider or model. The older `cached_tokens` parameter is deprecated; use `cache_read_tokens`.
+
+To estimate a cost from text before you send it, use `estimate_cost_from_text(provider, model, input_text, output_text)`. It assumes four characters per token, so the result is approximate.
 
 ---
 
@@ -130,15 +219,17 @@ print(f"Estimated cost: ${cost:.4f}")
 
 ### Metric Names
 
-- `bot.cost_usd` - Histogram of individual costs
-- `bot.cost_total_usd` - Counter of cumulative costs
+- `bot.cost_usd` - Histogram of the cost of each API call
+- `bot.cost_total_usd` - Counter of cumulative cost
+
+Both carry the attributes `provider` and `model`. In Prometheus, the names are `bot_cost_usd_*` and `bot_cost_total_usd`.
 
 ### Prometheus/Grafana Queries
 
 **Total cost in last hour:**
 
 ```promql
-sum(rate(bot_cost_total_usd[1h])) * 3600
+sum(increase(bot_cost_total_usd[1h]))
 ```
 
 **Cost by provider:**
@@ -150,7 +241,7 @@ sum by (provider) (rate(bot_cost_total_usd[5m]))
 **Average cost per API call:**
 
 ```promql
-rate(bot_cost_total_usd[5m]) / rate(bot_api_calls_total[5m])
+sum(rate(bot_cost_total_usd[5m])) / sum(rate(bot_api_calls_total{status="success"}[5m]))
 ```
 
 ---
@@ -194,13 +285,13 @@ groups:
   - name: cost_alerts
     rules:
       - alert: HighCostRate
-        expr: rate(bot_cost_total_usd[5m]) * 60 > 1.0
+        expr: sum(rate(bot_cost_total_usd[5m])) * 60 > 1.0
         for: 5m
         annotations:
           summary: "High cost rate detected"
 ```
 
-For more alert examples, see the [SETUP.md alerting section](SETUP.md#alerting).
+For more alert examples, see the [SETUP.md alerting section](SETUP.md#alerting-rules).
 
 ---
 
@@ -219,9 +310,8 @@ sum by (model) (increase(bot_cost_total_usd[24h]))
 #### Cost Efficiency (Cost per Token)
 
 ```promql
-increase(bot_cost_total_usd[1h]) / 
-  (increase(bot_tokens_used{token_type="input"}[1h]) + 
-   increase(bot_tokens_used{token_type="output"}[1h]))
+sum by (provider) (increase(bot_cost_total_usd[1h])) /
+  sum by (provider) (increase(bot_tokens_used[1h]))
 ```
 
 **Use case:** Compare actual cost efficiency across providers
@@ -234,22 +324,22 @@ sum(increase(bot_cost_total_usd[1h]))
 
 **Use case:** Identify peak usage hours for cost optimization
 
-#### Cost per Conversation
+#### Cost per API Call
 
 ```promql
-increase(bot_cost_total_usd[24h]) / increase(bot_api_calls_total[24h])
+sum(increase(bot_cost_total_usd[24h])) / sum(increase(bot_api_calls_total[24h]))
 ```
 
-**Use case:** Track average conversation cost over time
+**Use case:** Track the average cost of a call over time
 
-#### Cache Effectiveness (Cost Savings)
+#### Cache Share of the Prompt
 
 ```promql
-# Estimated savings from caching
-sum(rate(bot_tokens_used{token_type="cached"}[5m])) * 0.0000027  # Anthropic cache savings ($2.70 per 1M tokens = $0.0000027 per token)
+sum(rate(bot_tokens_used{token_type="cached"}[5m])) /
+  (sum(rate(bot_tokens_used{token_type="cached"}[5m])) + sum(rate(bot_tokens_used{token_type="input"}[5m])))
 ```
 
-**Use case:** Measure ROI of prompt caching
+**Use case:** See how much of the prompt goes through the cache. The `cached` count includes cache writes as well as cache reads, so this is an upper bound on the cache hit rate. Only `AnthropicBot` records cached tokens.
 
 #### Provider Cost Comparison
 
@@ -264,7 +354,7 @@ topk(3, sum by (provider) (increase(bot_cost_total_usd[7d])))
 #### Sudden Cost Spike
 
 ```promql
-(rate(bot_cost_total_usd[5m]) - rate(bot_cost_total_usd[5m] offset 1h)) > 0.5
+(sum(rate(bot_cost_total_usd[5m])) - sum(rate(bot_cost_total_usd[5m] offset 1h))) * 60 > 0.5
 ```
 
 **Alert threshold:** Cost rate increased by $0.50/min
@@ -272,10 +362,10 @@ topk(3, sum by (provider) (increase(bot_cost_total_usd[7d])))
 #### Unusual Model Usage
 
 ```promql
-sum by (model) (rate(bot_api_calls_total[5m])) > 10
+sum by (model) (rate(bot_api_calls_total{model=~".*opus.*"}[5m])) * 60 > 10
 ```
 
-**Alert threshold:** More than 10 calls/min to expensive models
+**Alert threshold:** More than 10 calls/min to an expensive model
 
 ### Budget Tracking
 
@@ -285,7 +375,7 @@ sum by (model) (rate(bot_api_calls_total[5m])) > 10
 sum(increase(bot_cost_total_usd[24h])) / 10.0  # Assuming $10 daily budget
 ```
 
-**Use case:** Track percentage of daily budget consumed
+**Use case:** Track the fraction of the daily budget consumed
 
 #### Projected Monthly Cost
 
@@ -297,12 +387,7 @@ sum(increase(bot_cost_total_usd[24h])) * 30
 
 ### Dashboard Integration
 
-All these queries can be visualized in Grafana. See [DASHBOARDS.md](DASHBOARDS.md) for:
-
-- Pre-built dashboard JSON templates
-- Panel configuration examples
-- Visualization best practices
-- Cost tracking dashboard screenshots
+All these queries can be visualized in Grafana. See [DASHBOARDS.md](DASHBOARDS.md) for dashboard JSON templates and panel configuration examples.
 
 ---
 
@@ -310,68 +395,40 @@ All these queries can be visualized in Grafana. See [DASHBOARDS.md](DASHBOARDS.m
 
 ### 1. Use Smaller Models
 
-**Cost comparison for 1M input + 500K output tokens:**
+**Cost for 1M input + 500K output tokens (no caching):**
 
 | Model | Cost | Use Case |
 |-------|------|----------|
-| claude-3-5-haiku | $2.80 | Simple tasks, high volume |
-| claude-3-5-sonnet | $10.50 | Balanced performance |
-| claude-opus-4 | $60.00 | Complex reasoning |
+| gemini-2.5-flash | $0.45 | Simple tasks, cost-sensitive |
 | gpt-4o-mini | $0.45 | Simple tasks, cost-sensitive |
-| gpt-4o | $8.00 | General purpose |
+| claude-haiku-5-5 | $0.35 with prompts up to 100K tokens; $1.75 above | Simple tasks, high volume |
+| gpt-4.1 | $6.00 | General purpose |
+| claude-sonnet-5-5 | $7.00 | Balanced performance |
+| claude-opus-5-5 | $14.00 | Complex reasoning |
+
+With Haiku 5.5, keep each prompt under 100,000 tokens where you can. A prompt above the threshold costs five times as much per token.
 
 ### 2. Leverage Caching
 
-Prompt caching can save up to 90% on repeated input:
+`AnthropicBot` uses prompt caching automatically. It marks the tool definitions and the conversation history, so a long conversation mostly reads from the cache:
 
 ```python
 bot = AnthropicBot()
 
-# First call - no cache (full cost)
-response1 = bot.respond("Analyze this document...")
-# Cost: $3.00 for 1M input tokens
+# First call: the prompt is written to the cache (1.25x input price)
+bot.respond("Analyze this document...")
 
-# Second call - 90% cached
-response2 = bot.respond("Now summarize the key points")
-# Cost: $0.30 for 1M cached tokens
-# Savings: $2.70 (90%)
+# Later calls: the earlier conversation is read from the cache (0.1x input price)
+bot.respond("Now summarize the key points")
 ```
 
 **Best practices:**
 
-- ✅ Reuse conversation context
-- ✅ Keep system prompts consistent
-- ✅ Use long-lived bot instances
+- ✅ Continue one conversation instead of starting a new bot for each question
+- ✅ Keep the system message and tool set unchanged during a conversation
+- ✅ Send follow-up requests within the provider's cache lifetime
 
-**Monitoring cache effectiveness:**
-
-```promql
-# Cache hit rate
-sum(rate(bot_tokens_used{token_type="cached"}[5m])) / 
-  sum(rate(bot_tokens_used{token_type="input"}[5m]))
-```
-
-### 3. Use Batch API
-
-50% discount for non-urgent requests (24-hour turnaround).
-
-**Cost comparison:**
-
-- Real-time API: $3.00/1M input tokens
-- Batch API: $1.50/1M input tokens
-- **Savings: 50%**
-
-### 4. Optimize Token Usage
-
-**Reduce input tokens:**
-
-```python
-# Bad: Verbose prompt (1000 tokens)
-prompt = "Please analyze the following code..."
-
-# Good: Concise prompt (200 tokens)
-prompt = "Analyze this code and explain key functions:"
-```
+### 3. Optimize Token Usage
 
 **Limit output tokens:**
 
@@ -383,23 +440,24 @@ bot = AnthropicBot(max_tokens=500)  # Limit output length
 
 ```promql
 # Average tokens per API call
-rate(bot_tokens_used[5m]) / rate(bot_api_calls_total[5m])
+sum(rate(bot_tokens_used[5m])) / sum(rate(bot_api_calls_total[5m]))
 ```
 
-### 5. Cost-Aware Model Selection
+### 4. Cost-Aware Model Selection
 
 ```python
-from bots import AnthropicBot
-from bots.foundation.base import Engines
+from bots import AnthropicBot, Engines
 
 def get_bot_for_task(complexity):
     if complexity == "simple":
-        return AnthropicBot(model_engine=Engines.CLAUDE_3_5_HAIKU)
+        return AnthropicBot(model_engine=Engines.CLAUDE_HAIKU_LATEST)
     elif complexity == "medium":
-        return AnthropicBot(model_engine=Engines.CLAUDE_3_5_SONNET)
+        return AnthropicBot(model_engine=Engines.CLAUDE_SONNET_LATEST)
     else:
-        return AnthropicBot(model_engine=Engines.CLAUDE_OPUS_4)
+        return AnthropicBot(model_engine=Engines.CLAUDE_OPUS_LATEST)
 ```
+
+The `CLAUDE_*_LATEST` members resolve to the newest model of that family when the bot is created. To pin a model, use a specific member such as `Engines.CLAUDE55_HAIKU`.
 
 **Track model selection effectiveness:**
 
@@ -408,9 +466,7 @@ def get_bot_for_task(complexity):
 sum by (model) (rate(bot_cost_total_usd[1h]))
 ```
 
----
-
-### 6. Set Cost Budgets and Alerts
+### 5. Set Cost Budgets and Alerts
 
 **Daily budget alert:**
 
@@ -421,13 +477,20 @@ sum by (model) (rate(bot_cost_total_usd[1h]))
     summary: "Daily cost budget of $10 exceeded"
 ```
 
-**Per-conversation cost alert:**
+**In-process budget check:**
 
-```yaml
-- alert: ExpensiveConversation
-  expr: bot_cost_usd > 1.0
-  annotations:
-    summary: "Single conversation cost exceeded $1"
+```python
+import time
+from bots.observability import metrics
+
+start = time.time()
+BUDGET_USD = 5.00
+
+for task in tasks:
+    if metrics.get_total_cost(start) > BUDGET_USD:
+        print("Budget used up; stopping")
+        break
+    bot.respond(task)
 ```
 
 ---
@@ -436,124 +499,28 @@ sum by (model) (rate(bot_cost_total_usd[1h]))
 
 ### Anthropic
 
-**Best for cost optimization:**
-
-- ✅ Highest cache discount (90%)
-- ✅ Competitive pricing on Sonnet models
-- ✅ Haiku is extremely cost-effective
-
-**Cost tracking:**
-
-```python
-from bots import AnthropicBot
-from bots.observability.cost_calculator import calculate_cost
-
-bot = AnthropicBot()
-response = bot.respond("Hello")
-
-cost = calculate_cost(
-    provider="anthropic",
-    model=bot.model_engine.value,
-    input_tokens=response.usage.input_tokens,
-    output_tokens=response.usage.output_tokens
-)
-```
+- Cache reads cost 10% of the input price; cache writes cost 125%.
+- Caching is automatic, and the recorded cost includes it.
+- Haiku 5.5 has a long-context tier above 100,000 prompt tokens.
 
 ### OpenAI
 
-**Best for:**
-
-- ✅ GPT-4o-mini is cheapest option ($0.15/$0.60)
-- ✅ Good balance of cost and performance
+- The registry holds a 50% cache read discount, but `ChatGPT_Bot` does not report cached tokens. Recorded cost uses the normal input price for the whole prompt.
 
 ### Google (Gemini)
 
-**Best for:**
-
-- ✅ Gemini 2.0 Flash is very cost-effective ($0.15/$0.60)
-- ✅ Good cache discount (75%)
-- ✅ Long context windows
-
----
-
-## Real-World Examples
-
-### Example 1: Documentation Generation
-
-**Task:** Generate documentation for 100 Python files
-
-```python
-from bots import AnthropicBot
-from bots.foundation.base import Engines
-
-# Use Haiku for cost efficiency
-bot = AnthropicBot(model_engine=Engines.CLAUDE_3_5_HAIKU)
-
-total_cost = 0
-for file in python_files:
-    response = bot.respond(f"Document this code: {file.read()}")
-    total_cost += 0.01  # Approximate cost per file
-
-print(f"Total cost: ${total_cost:.2f}")
-# Output: Total cost: $1.00
-```
-
-**Cost comparison:**
-
-| Model | Cost per file | Total (100 files) |
-|-------|--------------|-------------------|
-| Haiku | $0.01 | $1.00 |
-| Sonnet | $0.04 | $4.00 |
-| Opus | $0.20 | $20.00 |
-
-### Example 2: Customer Support Bot
-
-**Task:** Handle 1000 support queries per day
-
-```python
-bot = AnthropicBot()
-
-# First query - full cost
-response = bot.respond("How do I reset my password?")
-# Cost: $0.003
-
-# Subsequent queries - 90% cached
-for query in queries:
-    response = bot.respond(query)
-    # Cost: ~$0.0003 (90% cached)
-
-# Daily cost: $0.30
-# Monthly cost: $9.00 (vs $90 without caching)
-```
-
-### Example 3: Code Review Service
-
-**Task:** Review 50 PRs per day
-
-```python
-bot = AnthropicBot(model_engine=Engines.CLAUDE_3_5_SONNET)
-
-for pr in pull_requests:
-    response = bot.respond(f"Review this code: {pr.diff}")
-    # Cost per review: $0.05
-
-# Daily cost: $2.50
-# Monthly cost: $75
-```
-
-**Optimization:** Use Haiku for simple PRs, Sonnet for complex ones
-
-- **Savings:** ~40% ($45/month)
+- The registry holds a 75% cache read discount, but `GeminiBot` does not report cached tokens. Recorded cost uses the normal input price for the whole prompt.
 
 ---
 
 ## Next Steps
 
-- [Dashboard Examples](DASHBOARDS.md) - Pre-built Grafana dashboards and templates
+- [Dashboard Examples](DASHBOARDS.md) - Grafana dashboards and templates
 - [Setup Guide](SETUP.md) - Configure OpenTelemetry exporters and alerting
-- [Callbacks Guide](CALLBACKS.md) - Implement custom callbacks for cost tracking
+- [Per-Bot Tracking](../observability_per_bot_tracking.md) - Attribute cost to individual bots
+- [Callbacks Guide](CALLBACKS.md) - Hook into bot operations
 
 ---
 
-**Last Updated**: October 2025
-**Pricing Data**: October 2025
+**Last Updated**: December 2026
+**Pricing Data**: `bots/foundation/models.py`, snapshot of December 2026

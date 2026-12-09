@@ -10,15 +10,16 @@ Install the latest version straight from the repository:
 pip install git+https://github.com/benbuzz790/bots.git
 ```
 
-If you plan to work on the library itself, clone it and install in editable mode with the development extras:
+If you plan to work on the library itself, clone it and install it in editable mode with the development requirements. `requirements-dev.txt` pins the formatter versions CI uses (black 26.12.0, isort 9.0.2), so install from it rather than relying on the `[dev]` extra alone:
 
 ```bash
 git clone https://github.com/benbuzz790/bots.git
 cd bots
-pip install -e .[dev]
+pip install -r requirements.txt -r requirements-dev.txt
+pip install -e .
 ```
 
-You need Python 3.12 or newer and an API key for at least one provider (Anthropic, OpenAI, or Google).
+You need Python 3.12 or newer and an API key for at least one provider (Anthropic, OpenAI, or Google). The install brings in the three provider SDKs (`anthropic`, `openai` 1.45 or newer, and `google-genai`).
 
 ## API keys
 
@@ -34,7 +35,9 @@ On Windows PowerShell:
 $env:ANTHROPIC_API_KEY="your-key-here"
 ```
 
-Use `OPENAI_API_KEY` or `GEMINI_API_KEY` instead, or in addition, for the other providers.
+Use `OPENAI_API_KEY` for OpenAI and `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) for Gemini, instead of or in addition to the Anthropic key.
+
+`bots.AnthropicBot()` uses the latest Claude Sonnet by default. It asks the Anthropic API which model that is, so creating a bot needs the key and a network connection. Pass `model_engine=bots.Engines.CLAUDE46_SONNET` (or any other specific model) to skip the lookup. The other providers are `bots.ChatGPT_Bot`, which defaults to `gpt-4.1`, and `GeminiBot` from `bots.foundation.gemini_bots`.
 
 ## Level 1: a bot and a tool
 
@@ -86,7 +89,7 @@ bot.add_tools(code_tools)   # adds view(), view_dir(), and patch_edit()
 bot.respond("Create a Flask app in app.py with a basic /health route.")
 ```
 
-Once a bot has built up useful context, save it. `save` writes the entire bot to one `.bot` file: the full conversation tree, every tool as source code, and all the configuration. `load` restores it exactly, on this machine or any other.
+Once a bot has built up useful context, save it. `save` writes the entire bot to one `.bot` file: the full conversation tree, every tool as source code, and all the configuration. `load` restores it exactly, on this machine or any other, and puts the bot back on the conversation node where it was saved.
 
 ```python
 bot.respond("Read every Python file here and map out the architecture.")
@@ -98,6 +101,8 @@ expert.respond("Write thorough tests for the main module.")
 ```
 
 This turns context into something you build once and reuse. The expensive part, teaching the bot about your project, happens a single time.
+
+Tools are saved as source code together with the module-level values they use. If a tool function reads a module-level list or dict whose contents cannot be stored (a list of locks or open connections, for example), `save` raises a `ValueError` that names the global, rather than writing a file whose tool would fail after loading. Build such objects inside the function instead.
 
 ## Level 3: functional prompts
 
@@ -165,7 +170,7 @@ response, node = fp.tree_of_thought(
 )
 ```
 
-`prompt_for` builds a prompt per item from your data and runs them, optionally in parallel branches:
+`prompt_for` builds a prompt per item from your data and runs them, either in one conversation or as independent branches:
 
 ```python
 files = ["auth.py", "api.py", "models.py", "utils.py"]
@@ -174,7 +179,7 @@ responses, nodes = fp.prompt_for(
     bot,
     files,
     lambda f: f"Do a detailed review of {f}, focusing on best practices.",
-    should_branch=True,   # one independent branch per file, in parallel
+    should_branch=True,   # one independent branch per file
 )
 ```
 
@@ -216,7 +221,7 @@ python -m bots.dev.cli
 python -m bots.dev.cli codebase_expert.bot
 ```
 
-Inside, you chat normally and use slash commands to drive the session. `/up`, `/down`, `/left`, and `/right` move around the conversation tree; `/auto` lets the bot work until it stops using tools; and `/fp` opens a wizard that runs any functional prompt with prompts you enter on the spot. The [CLI Primer](CLI_PRIMER.md) is the complete reference.
+Inside, you chat normally and use slash commands to drive the session. `/up`, `/down`, `/left`, and `/right` move around the conversation tree; `/auto` lets the bot work until it stops using tools; `/save` and `/load` store and restore the bot; and `/fp` opens a wizard that runs any functional prompt with prompts you enter on the spot. The [CLI Primer](CLI_PRIMER.md) is the complete reference.
 
 ## Level 6: runtime code generation with @lazy
 

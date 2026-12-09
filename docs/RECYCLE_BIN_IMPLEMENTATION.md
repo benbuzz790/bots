@@ -1,63 +1,43 @@
-# PowerShell Recycle Bin Implementation Summary
+# PowerShell Recycle Bin for `rm` and `del`
 
-## What Was Implemented
+## What It Does
 
-Added safe file deletion functionality to the PowerShell session initialization in bots/tools/terminal_tools.py.
+The PowerShell session that `execute_powershell` uses sends files deleted with `rm` or `del` to the Recycle Bin on Windows. A file a bot deletes by accident can then be restored.
 
-### Changes Made
+The code is in `PowerShellSession.__enter__` in `bots/tools/terminal_tools.py`.
 
-**File Modified:** bots/tools/terminal_tools.py::PowerShellSession::**enter**
-**Functionality Added:**
+## How It Works
 
-1. **Remove-ItemSafely function** - A PowerShell function that intercepts file/folder deletions and sends items to the Recycle Bin instead of permanent deletion
-2. **Aliases** - Set up **rm** and **del** aliases to use the safe function
-3. **Microsoft.VisualBasic integration** - Uses the .NET FileSystem class to properly handle Recycle Bin operations
+When the session starts, it defines a PowerShell function, `Remove-ItemSafely`, and points the aliases `rm` and `del` to it.
 
-### How It Works
+- **On Windows**, the function loads the `Microsoft.VisualBasic` assembly. For each path it resolves the full path, then calls `FileSystem.DeleteFile` or `FileSystem.DeleteDirectory` with the `SendToRecycleBin` option.
+- **On other systems**, the function calls the standard `Remove-Item` with the same `-Recurse` and `-Force` switches. There is no Recycle Bin, so the deletion is permanent.
 
-When the PowerShell session initializes, it now:
+## Limits
 
-1. Loads the Microsoft.VisualBasic assembly
-2. Defines the Remove-ItemSafely function that:
-   - Accepts file/folder paths
-   - Resolves the full path
-   - Checks if it's a file or directory
-   - Uses the appropriate FileSystem method to send to Recycle Bin
-3. Creates aliases so common delete commands are safe by default
+- Only the aliases `rm` and `del` are changed. A direct call to `Remove-Item` uses the built-in cmdlet and deletes permanently. So do `ri`, `erase`, `rd`, `rmdir`, .NET calls and external programs.
+- The function accepts `-Recurse` and `-Force` but ignores them on Windows: a directory always goes to the Recycle Bin with its contents.
+- This protects against accidents. It is not a security control. See [Sandboxing.md](Sandboxing.md).
 
-### Test Coverage
-
-Created two comprehensive tests in:
-tests/integration/test_powershell_tool/test_terminal_tools_production_cases.py
-**Tests:**
-
-1. test_recycle_bin_functionality - Tests Remove-Item, rm, del commands and directory deletion
-2. test_recycle_bin_vs_permanent_deletion - Verifies the assembly is loaded and functioning
-Both tests pass successfully.
-
-### Usage
-
-All PowerShell delete commands in the bot's session now automatically use Recycle Bin:
-
-- Remove-Item file.txt -> Recycle Bin
-- rm file.txt -> Recycle Bin
-- del file.txt -> Recycle Bin
-- Remove-Item folder -Recurse -> Recycle Bin
-
-### Benefits
-
-- **Safety**: Accidental deletions can be recovered from Recycle Bin
-- **Transparency**: Works automatically without user intervention
-- **Compatibility**: Maintains standard PowerShell command syntax
-
-## Testing
-
-Run tests with:
+## Usage
 
 ```powershell
-pytest tests/integration/test_powershell_tool/test_terminal_tools_production_cases.py::TestPowerShellProductionEdgeCases::test_recycle_bin_functionality -v
-pytest tests/integration/test_powershell_tool/test_terminal_tools_production_cases.py::TestPowerShellProductionEdgeCases::test_recycle_bin_vs_permanent_deletion -v
+rm file.txt        # Recycle Bin on Windows
+del file.txt       # Recycle Bin on Windows
+rm folder          # Recycle Bin on Windows, with its contents
+Remove-Item file.txt   # Permanent
+```
+
+## Tests
+
+`tests/integration/test_powershell_tool/test_terminal_tools_production_cases.py`, class `TestPowerShellProductionEdgeCases`:
+
+- `test_recycle_bin_functionality`
+- `test_recycle_bin_vs_permanent_deletion`
+
+```powershell
+pytest tests/integration/test_powershell_tool/test_terminal_tools_production_cases.py -k recycle_bin -v -n0
 ```
 
 ---
-*Implementation Date: 2025-10-24*
+*Implemented: 2025-10-24*

@@ -1,223 +1,130 @@
-# CLI Frontend Development Guide
-## Overview
-The Bots CLI uses a frontend abstraction layer to separate presentation logic from business logic. This enables multiple frontend implementations (terminal, GUI, web, plugins) to share the same command handlers.
-## Architecture
-### Core Components
-**CLIFrontend (Abstract Base Class)**
-- Defines the interface all frontends must implement
-- Located in `bots/dev/cli_frontend.py`
-- Provides methods for display and user input
-**TerminalFrontend (Default Implementation)**
-- Terminal-based implementation using ANSI colors
-- Uses the current `pretty()` display behavior
-- Default frontend for the CLI
-**Handler Classes**
-- Return structured data instead of calling display functions
-- Business logic separated from presentation
-- Easy to test with mock frontends
-### Data Flow
-```
-User Input → CLI → Handler → Data Dict → Frontend → Display
-                     ↓
-                  Business Logic
-                  (no display calls)
-```
-## Creating a Custom Frontend
-### Step 1: Implement CLIFrontend
+# CLI Frontend Guide
+
+This guide explains how to put a different user interface on top of a bot: a log file, a GUI, a web page. It describes what the code does today.
+
+## What exists
+
+There are three pieces.
+
+**`CLIFrontend`** (`bots/dev/cli_frontend.py`) is an abstract base class. It names the nine operations a user interface needs: six for display and three for input.
+
+**`TerminalFrontend`** (same file) is the terminal implementation. It takes a `CLIConfig`, prints with ANSI colors, and obeys the `color` and `verbose` settings.
+
+**`BotSession`** (`bots/dev/bot_session.py`) holds the bot, the command handlers, and the session state. Its interface is one method: `session.input(text)` takes a chat message or a slash command and returns a string.
+
+One thing is not connected yet. The interactive CLI (`python -m bots.dev.cli`) does not send its output through a `CLIFrontend`. It reads with `input()` and prints through its own callbacks. Setting a `frontend` attribute on the CLI or its context has no effect. To use your own frontend, write the loop that drives it. The two ways to do that are shown below.
+
+## The interface
+
 ```python
+from typing import Any, Dict
+
 from bots.dev.cli_frontend import CLIFrontend
-class MyCustomFrontend(CLIFrontend):
-    \"\"\"Custom frontend implementation.\"\"\"
-    def display_message(self, role: str, content: str) -> None:
-        \"\"\"Display a conversation message.\"\"\"
-        # Your implementation here
-        pass
-    def display_system(self, message: str) -> None:
-        \"\"\"Display a system message.\"\"\"
-        # Your implementation here
-        pass
-    def display_error(self, message: str) -> None:
-        \"\"\"Display an error message.\"\"\"
-        # Your implementation here
-        pass
-    def display_metrics(self, metrics: dict) -> None:
-        \"\"\"Display API usage metrics.\"\"\"
-        # Your implementation here
-        pass
-    def display_tool_call(self, name: str, args: dict) -> None:
-        \"\"\"Display a tool being called.\"\"\"
-        # Your implementation here
-        pass
-    def display_tool_result(self, name: str, result: str) -> None:
-        \"\"\"Display a tool result.\"\"\"
-        # Your implementation here
-        pass
-    def get_user_input(self, prompt: str = \">>> \") -> str:
-        \"\"\"Get single-line input from user.\"\"\"
-        # Your implementation here
-        pass
-    def get_multiline_input(self, prompt: str) -> str:
-        \"\"\"Get multi-line input from user.\"\"\"
-        # Your implementation here
-        pass
-    def confirm(self, question: str) -> bool:
-        \"\"\"Ask user for yes/no confirmation.\"\"\"
-        # Your implementation here
-        pass
+
+
+class MyFrontend(CLIFrontend):
+    def display_message(self, role: str, content: str) -> None: ...
+    def display_system(self, message: str) -> None: ...
+    def display_error(self, message: str) -> None: ...
+    def display_metrics(self, metrics: Dict[str, Any]) -> None: ...
+    def display_tool_call(self, name: str, args: Dict[str, Any]) -> None: ...
+    def display_tool_result(self, name: str, result: str) -> None: ...
+    def get_user_input(self, prompt: str = ">>> ") -> str: ...
+    def get_multiline_input(self, prompt: str) -> str: ...
+    def confirm(self, question: str) -> bool: ...
 ```
-### Step 2: Use Your Frontend
+
+All nine methods are abstract, so a subclass must define every one. `CLIFrontend` has no constructor arguments; take whatever your frontend needs in your own `__init__`.
+
+`display_metrics` receives a dict that can contain `input_tokens`, `output_tokens`, `cost`, `duration`, and, when session totals are known, `session_tokens` and `session_cost`.
+
+## Option 1: drive a bot directly
+
+[`examples/logging_frontend.py`](../examples/logging_frontend.py) is a complete, working frontend. `LoggingFrontend` writes every message, tool call, and tool result to a file and echoes it to the terminal. `run_logged_session` is the loop that connects it to a bot:
+
 ```python
-from bots.dev.cli import CLI
-from my_frontend import MyCustomFrontend
-# Create CLI with custom frontend
-cli = CLI()
-cli.context.frontend = MyCustomFrontend(cli.context)
-cli.run()
+from bots import AnthropicBot
+from examples.logging_frontend import LoggingFrontend, run_logged_session
+
+frontend = LoggingFrontend("session.log")
+run_logged_session(AnthropicBot(), frontend)
 ```
-## Handler Return Format
-Handlers return structured data that frontends can display appropriately.
-### Return Types
-**String (Simple Messages)**
+
+The loop is short, and you can copy it for your own frontend. Each turn it:
+
+1. Reads a line with `frontend.get_user_input()`.
+2. Calls `bot.respond()`. The bot runs its own tool calls inside this call.
+3. Reports the tool calls and results of that turn with `display_tool_call()` and `display_tool_result()`. It reads them from `bot.tool_handler.get_requests()` and `get_results()`.
+4. Shows the reply with `display_message()`, or the exception with `display_error()`.
+
+This option gives you chat only. It has no slash commands.
+
+## Option 2: drive a BotSession
+
+`BotSession` gives you the slash commands too. It does no terminal reading of its own for ordinary input:
+
 ```python
-def some_handler(self, bot: Bot, context: CLIContext, args: List[str]) -> str:
-    return \"Operation completed successfully\"
+from bots.dev.bot_session import BotSession
+
+session = BotSession()                 # or BotSession("mybot.bot")
+frontend = MyFrontend()
+
+while True:
+    text = frontend.get_user_input("You: ")
+    reply = session.input(text)
+    if reply == "__EXIT__":            # the user typed /exit
+        break
+    frontend.display_message("assistant", reply)
 ```
-**Dict (Structured Data)**
+
+`session.input()` returns:
+
+- the bot's reply, for a chat message;
+- the command's output, for a slash command;
+- both, joined by a blank line, for a message that ends in a command (`fix the tests /auto`);
+- the string `"__EXIT__"` for `/exit`.
+
+After each call, `session.last_command_response` holds only the text that is not a bot reply: command output, a chat error with its recovery notice, and auto-stash messages. The interactive CLI displays that part and leaves replies to its real-time callbacks. A frontend that shows the return value of `input()` does not need it.
+
+A chat error does not raise. The session restores the bot from its automatic backup and returns `Chat error: ...` followed by the restore message.
+
+To get tool calls as they happen, give the bot a callbacks object (see [Callbacks](observability/CALLBACKS.md)) that calls your frontend from `on_tool_start` and `on_tool_complete`. `RealTimeDisplayCallbacks` in `bots/dev/cli.py` is the terminal version.
+
+### Commands that still use the terminal
+
+Some handlers ask their own questions with `input()` and `print()`. Under a non-terminal frontend these will block or print to stdout:
+
+- `/save` and `/load` ask for a filename.
+- `/fp` and `/broadcast_fp` run a wizard.
+- `/p`, `/r`, and `/d` ask you to choose a prompt when the search is ambiguous or empty.
+- `/auto` reads the ESC key from the terminal.
+
+The other commands only return text. [CLI Handler Return Format](HANDLER_RETURN_FORMAT.md) describes what handlers return.
+
+## Testing a frontend
+
+A frontend is an ordinary class, so test it directly:
+
 ```python
-def some_handler(self, bot: Bot, context: CLIContext, args: List[str]) -> dict:
-    return {
-        \"type\": \"system\",  # or \"error\", \"message\", \"metrics\"
-        \"content\": \"Detailed message here\"
-    }
+from examples.logging_frontend import LoggingFrontend
+
+
+def test_messages_are_logged(tmp_path):
+    log = tmp_path / "session.log"
+    frontend = LoggingFrontend(str(log))
+
+    frontend.display_message("user", "Hello")
+
+    assert "USER: Hello" in log.read_text(encoding="utf-8")
 ```
-**Tuple (Multiple Values)**
-```python
-def load_prompt(self, bot: Bot, context: CLIContext, args: List[str]) -> tuple:
-    return (\"Prompt loaded\", prompt_content)
-```
-### Display Type Mapping
-| Return Type | Frontend Method |
-|------------|----------------|
-| `{\"type\": \"system\", ...}` | `display_system()` |
-| `{\"type\": \"error\", ...}` | `display_error()` |
-| `{\"type\": \"message\", ...}` | `display_message()` |
-| `{\"type\": \"metrics\", ...}` | `display_metrics()` |
-| Plain string | `display_system()` |
-## Testing Your Frontend
-### Unit Tests
-```python
-import pytest
-from my_frontend import MyCustomFrontend
-from bots.dev.cli import CLIContext
-def test_display_message():
-    context = CLIContext()
-    frontend = MyCustomFrontend(context)
-    # Test message display
-    frontend.display_message(\"user\", \"Hello\")
-    # Assert your expected behavior
-def test_display_error():
-    context = CLIContext()
-    frontend = MyCustomFrontend(context)
-    # Test error display
-    frontend.display_error(\"Something went wrong\")
-    # Assert your expected behavior
-```
-### Integration Tests
-```python
-def test_handler_with_frontend():
-    \"\"\"Test that handlers work with custom frontend.\"\"\"
-    from bots.dev.cli import CLI, CLIContext
-    from bots.foundation.anthropic_bots import AnthropicBot
-    bot = AnthropicBot()
-    context = CLIContext()
-    context.frontend = MyCustomFrontend(context)
-    # Test a handler
-    from bots.dev.cli import StateHandler
-    handler = StateHandler()
-    result = handler.save(bot, context, [\"test.bot\"])
-    # Verify result format
-    assert isinstance(result, dict)
-    assert "type" in result and "message" in result
-```
-## Examples
-### GUI Frontend (Conceptual)
-```python
-import tkinter as tk
-from bots.dev.cli_frontend import CLIFrontend
-class GUIFrontend(CLIFrontend):
-    def __init__(self, context, root):
-        super().__init__(context)
-        self.root = root
-        self.text_widget = tk.Text(root)
-        self.text_widget.pack()
-    def display_message(self, role: str, content: str) -> None:
-        color = \"blue\" if role == \"user\" else \"green\"
-        self.text_widget.insert(tk.END, f\"{role}: {content}\\n\", color)
-    def display_system(self, message: str) -> None:
-        self.text_widget.insert(tk.END, f\"System: {message}\\n\", \"gray\")
-    # ... implement other methods
-```
-### Web Frontend (Conceptual)
-```python
-from flask import Flask, render_template, request
-from bots.dev.cli_frontend import CLIFrontend
-class WebFrontend(CLIFrontend):
-    def __init__(self, context):
-        super().__init__(context)
-        self.messages = []
-    def display_message(self, role: str, content: str) -> None:
-        self.messages.append({
-            \"role\": role,
-            \"content\": content,
-            \"type\": \"message\"
-        })
-    def display_system(self, message: str) -> None:
-        self.messages.append({
-            \"content\": message,
-            \"type\": \"system\"
-        })
-    # ... implement other methods
-```
-## Best Practices
-1. **Keep frontends stateless** - Store state in CLIContext, not frontend
-2. **Handle all abstract methods** - Implement every method from CLIFrontend
-3. **Test thoroughly** - Use mock frontends for handler tests
-4. **Follow conventions** - Match TerminalFrontend behavior for consistency
-5. **Document differences** - If your frontend behaves differently, document why
-## Troubleshooting
-### Handler still calling display functions directly
-Some handlers may have legacy display calls. These should be refactored to return data instead.
-**Before:**
-```python
-def my_handler(self, bot, context, args):
-    pretty(\"Result\", \"system\")
-    return None
-```
-**After:**
-```python
-def my_handler(self, bot, context, args):
-    return \"Result\"
-```
-### Frontend not receiving data
-Check that CLI._handle_command() is routing handler results to the frontend:
-```python
-result = handler_method(bot, context, args)
-if isinstance(result, dict):
-    context.frontend.display_system(result[\"content\"])
-elif isinstance(result, str):
-    context.frontend.display_system(result)
-```
-## Future Enhancements
-Potential improvements to the frontend system:
-- **Rich terminal UI** - Using textual or prompt_toolkit
-- **Progress indicators** - For long-running operations
-- **Interactive tree visualization** - Visual conversation tree navigation
-- **Syntax highlighting** - For code in messages
-- **Mouse support** - Click to navigate tree
-- **Themes** - Customizable color schemes
-## Contributing
-When adding new handler methods:
-1. Return data (string or dict), don't call display functions
-2. Add tests for the handler
-3. Update this guide if new return formats are introduced
-4. Ensure backward compatibility with existing frontends
+
+To test a loop without API calls, use `MockBot` from `bots.testing` in place of a real bot.
+
+## Writing handlers
+
+When you add a command handler:
+
+1. Return the output (a string, or a dict with `type` and `message`). Do not print it.
+2. Avoid `input()` in new handlers; take the value from `args` instead, so the command works under any frontend.
+3. Register the command in `BotSession.__init__` and add it to the `/help` text.
+4. Add a test for it.
