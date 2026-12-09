@@ -140,9 +140,11 @@ For lighter-weight safety within a session, the CLI keeps one backup of the bot 
 
 If the bot is editing real files, `/auto_stash` adds a layer of protection by creating a git stash before each of your messages, with an AI-generated description, so you can experiment and roll the working tree back. The stash covers changes to tracked files only. A new file that git does not track yet is not in the stash, so there is no snapshot of it to go back to: `git add` new files you care about, or copy them, before you let the bot edit them. The CLI tells you each time it creates a stash. `/load_stash` applies a specific stash by index or by part of its name.
 
+`/load_stash` runs `git stash apply` on the working tree as it is now. It does not first put the tree back to an earlier state. If your current edits touch the same lines as the stash, git rejects the apply or leaves conflict markers, and the CLI shows the git error. To keep your current edits, commit them or run `git stash push` yourself before you use `/load_stash`. The stash stays in the list after it is applied.
+
 ```text
 /auto_stash          # toggle automatic git stashing on
-/load_stash 0        # restore the most recent stash
+/load_stash 0        # apply the most recent stash to the working tree
 ```
 
 ## A reusable prompt library

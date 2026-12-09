@@ -1052,7 +1052,7 @@ export OTEL_BSP_SCHEDULE_DELAY=5000
 export OTEL_SDK_DISABLED=true
 ```
 
-or, for one bot, `AnthropicBot(enable_tracing=False)`.
+For one bot, `AnthropicBot(enable_tracing=False)` reduces tracing: the bot creates no response or API spans. It still creates tool spans (`tools.execute_all` and one span per tool), because the tool handler uses the global tracer.
 
 ---
 
