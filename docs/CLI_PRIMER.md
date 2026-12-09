@@ -95,7 +95,7 @@ Enter continue_prompt (default: ok):
 # the three endpoints are built in parallel, each as its own branch
 ```
 
-`/broadcast_fp` is the same wizard applied to leaves. It lists the leaves below your current node, asks which ones you want (numbers, or `all`), then runs your chosen pattern from each selected leaf, one leaf at a time. When it finishes, you are back on the node where you started. The result says on how many leaves the pattern ran; if it failed on any leaf, it lists each failure with its error.
+`/broadcast_fp` is the same wizard applied to leaves. It lists the leaves below your current node, asks which ones you want (numbers, or `all`), then runs your chosen pattern from each selected leaf, one leaf at a time. When it finishes, you are back on the node where you started. The result says on how many leaves the pattern ran; if it failed on any leaf, it lists each failure with its error. A pattern that catches its own errors, such as `branch`, counts as failed on a leaf when any of its steps produced no response.
 
 ```text
 You: /broadcast_fp
@@ -140,7 +140,7 @@ If the bot is editing real files, `/auto_stash` adds a layer of protection by cr
 
 `/load_stash` runs `git stash apply` on the working tree as it is now. It does not first put the tree back to an earlier state. If your current edits touch the same lines as the stash, git rejects the apply or leaves conflict markers, and the CLI shows the git error. To keep your current edits, commit them or run `git stash push` yourself before you use `/load_stash`. The stash stays in the list after it is applied.
 
-If the stash holds a new file and a different file of the same name now exists, `/load_stash` renames the existing file to `<name>.before-stash` before it applies the stash, and lists each renamed file. A file that is identical to the stashed one is simply replaced.
+If the stash holds a new file and a different file of the same name now exists, `/load_stash` renames the existing file to `<name>.before-stash` before it applies the stash, and lists each renamed file, also when the apply then fails. A file that is identical to the stashed one is simply replaced. A path inside a directory that is a link (a symlink or junction) is left alone, so a file outside the working tree is never removed or renamed; git then refuses that path.
 
 ```text
 /auto_stash          # toggle automatic git stashing on

@@ -55,6 +55,8 @@ with metrics.capture_call_metrics() as usage:
 usage["cost"]   # cost of the calls made inside the block, in this thread
 ```
 
+Captures nest. Your capture receives everything recorded inside it, including what a bot records in the capture it opens around each API call, and each value is counted once. A bot's own capture (opened with `owner=bot`) receives only that bot's calls: if a tool makes a second bot respond, the second bot's usage goes to the second bot and to your capture, not to the first bot.
+
 ## Problem Statement
 
 When several bots run concurrently, the global metrics cannot tell them apart. `get_and_clear_last_metrics()` without a `bot_id` returns the most recent recording in the process, whichever bot made it, and then clears it for every bot. Use `bot.last_metrics`, or a `bot_id`, when more than one bot runs.
@@ -219,11 +221,13 @@ def get_and_clear_last_metrics(bot_id: Optional[str] = None):
     """
 
 @contextmanager
-def capture_call_metrics() -> Iterator[Dict[str, float]]:
+def capture_call_metrics(owner: Any = None) -> Iterator[Dict[str, float]]:
     """Collect what is recorded inside the with block, in this thread only.
 
     Yields a dict with the keys input_tokens, output_tokens, cached_tokens, cost
-    and duration (the last call's). Other threads do not change it.
+    and duration (the last call's). Other threads do not change it. Captures nest:
+    a capture without an owner receives everything recorded inside it; a capture
+    with an owner receives only what is recorded while it is the innermost owned one.
     """
 ```
 

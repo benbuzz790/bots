@@ -1,5 +1,6 @@
 import ast
 import copy
+import dis
 import functools
 import hashlib
 import importlib
@@ -632,12 +633,21 @@ class ModuleLoadError(ToolHandlerError):
     """
 
 
+_GLOBAL_READ_OPCODES = frozenset({"LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS"})
+
+
 def _globals_read_by_local_functions(namespace: Dict[str, Any]) -> FrozenSet[str]:
-    """Global names read by functions defined in this namespace (nested code included)."""
+    """Global names read by functions defined in this namespace (nested code included).
+
+    Only real global loads count. co_names also lists attribute and method names, so with it
+    a tool calling DATA.items() would "read" an unrelated global named items.
+    """
     names = set()
 
     def visit(code: types.CodeType) -> None:
-        names.update(code.co_names)
+        for instruction in dis.get_instructions(code):
+            if instruction.opname in _GLOBAL_READ_OPCODES and isinstance(instruction.argval, str):
+                names.add(instruction.argval)
         for const in code.co_consts:
             if isinstance(const, types.CodeType):
                 visit(const)
@@ -728,6 +738,12 @@ class ToolHandler(ABC):
         self.modules: Dict[str, ModuleContext] = {}
         self.tool_registry: Dict[str, Dict[str, Any]] = {}  # For lazy-loading tools
         self._recorded: Dict[int, Dict[str, Any]] = {}  # results by request index during exec_requests
+        # (requests, recorded) of each exec_requests call still running, innermost last, and
+        # of the last one that finished. A tool can call bot.respond() and so run a nested
+        # exec_requests on this handler; these pairs let Ctrl+C recovery use the interrupted
+        # execution's own records, not the ones the nested run left in self.requests/_recorded.
+        self._active_executions: List[Tuple[List[Dict[str, Any]], Dict[int, Dict[str, Any]]]] = []
+        self._last_execution: Optional[Tuple[List[Dict[str, Any]], Dict[int, Dict[str, Any]]]] = None
 
     @staticmethod
     def _clean_decorator_source(source):
@@ -1015,14 +1031,20 @@ class ToolHandler(ABC):
         pending_interrupt: Optional[KeyboardInterrupt] = None
         for _ in range(3):
             try:
-                recorded = getattr(self, "_recorded", None) or {}
-                if self.results and not recorded:
-                    # A handler whose exec_requests keeps no per-index record: trust its results
-                    results = self.results
+                execution = self._execution_for(calls_node)
+                if execution is not None:
+                    # The interrupted execution's own records. A nested respond() inside one of
+                    # its tools may have replaced self.requests and self._recorded since.
+                    requests, recorded = execution
+                    results = self._merge_cancellations(requests, recorded)
                 else:
-                    # Covers every moment of exec_requests: nothing ran (all cancelled), some ran,
-                    # or all ran but self.results was not assigned yet
-                    results = self._merge_cancellations(self.requests, recorded)
+                    recorded = getattr(self, "_recorded", None) or {}
+                    if self.results and not recorded:
+                        # A handler whose exec_requests keeps no per-index record: trust its results
+                        results = self.results
+                    else:
+                        # Nothing ran yet (all cancelled), or a handler that keeps no execution pairs
+                        results = self._merge_cancellations(self.requests, recorded)
                 self.results = results
                 if results and calls_node is not None and calls_node.tool_calls:
                     calls_node._add_tool_results(results)
@@ -1031,6 +1053,29 @@ class ToolHandler(ABC):
                 pending_interrupt = again
         if pending_interrupt is not None:
             raise pending_interrupt
+
+    def _execution_for(
+        self, calls_node: Optional["ConversationNode"]
+    ) -> Optional[Tuple[List[Dict[str, Any]], Dict[int, Dict[str, Any]]]]:
+        """The (requests, recorded) pair of the exec_requests run for calls_node's tool calls.
+
+        Running executions are searched innermost first, then the last finished one. A pair
+        belongs to the node when its requests are the node's own call records (the node holds
+        the same dicts, see ConversationNode._add_tool_calls). Returns None if no run matches,
+        e.g. when Ctrl+C struck before the tools started.
+        """
+        calls = getattr(calls_node, "tool_calls", None) or []
+        if not calls:
+            return None
+        call_ids = {id(call) for call in calls}
+        candidates = list(reversed(getattr(self, "_active_executions", None) or []))
+        last = getattr(self, "_last_execution", None)
+        if last is not None:
+            candidates.append(last)
+        for requests, recorded in candidates:
+            if requests and all(id(request) in call_ids for request in requests):
+                return requests, recorded
+        return None
 
     def exec_requests(self) -> List[Dict[str, Any]]:
         """Execute pending tool requests and generate results.
@@ -1062,13 +1107,33 @@ class ToolHandler(ABC):
             # [{"status": "success", "content": "file contents..."}, ...]
             ```
         """
-        results = []
         requests = self.requests
-        # Results by request index, kept on the handler while the tools run. If Ctrl+C arrives
-        # after the loop but before self.results is set, exec_requests_for() can still rebuild
-        # the full result list from it.
+        # Results by request index, kept while the tools run. If Ctrl+C arrives after the loop
+        # but before the results are stored, store_interrupted_results() can still rebuild the
+        # full result list from it.
         recorded: Dict[int, Dict[str, Any]] = {}
         self._recorded = recorded
+        # Register this run, so recovery finds its records even if a tool runs a nested
+        # exec_requests on this handler (a tool calling bot.respond()).
+        execution = (requests, recorded)
+        active = self.__dict__.setdefault("_active_executions", [])
+        active.append(execution)
+        try:
+            return self._run_requests(requests, recorded)
+        finally:
+            for position in range(len(active) - 1, -1, -1):
+                if active[position] is execution:
+                    del active[position]
+                    break
+            self._last_execution = execution
+
+    def _run_requests(self, requests: List[Dict[str, Any]], recorded: Dict[int, Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Run requests in order, storing each result in recorded[index] as it finishes.
+
+        The body of exec_requests(). On Ctrl+C it sets self.results to the finished results
+        plus a cancellation for every other call, then lets the interrupt through.
+        """
+        results = []
 
         # Tool spans follow the owning bot's tracing setting (enable_tracing=False: no spans)
         if self._tool_tracing_enabled():
@@ -1914,7 +1979,9 @@ class ToolHandler(ABC):
             # Top-level definitions only. A nested def is not a module attribute; if it shares
             # its name with something the file imports, looking that name up in the module
             # would find (and tag) the imported function.
-            function_nodes = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            # Plain def only: exec_requests calls tools without awaiting them, so an async def
+            # would return an un-run coroutine.
+            function_nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
             sys.path.insert(0, os.path.dirname(abs_file_path))
             try:
                 exec(source, module.__dict__)
@@ -3040,6 +3107,7 @@ class ToolHandler(ABC):
         self.results = []
         self.requests = []
         self._recorded = {}
+        self._last_execution = None
 
     def add_request(self, request: Dict[str, Any]) -> None:
         """Add a new tool request to the pending requests.
@@ -3446,8 +3514,9 @@ class Bot(ABC):
         try:
             if METRICS_AVAILABLE and metrics:
                 # What this call records goes into a dict of its own (per thread), so another
-                # bot recording at the same moment cannot change this bot's numbers.
-                with metrics.capture_call_metrics() as captured:
+                # bot recording at the same moment cannot change this bot's numbers. owner=self:
+                # if a tool in this call makes another bot respond, that bot's usage stays out.
+                with metrics.capture_call_metrics(owner=self) as captured:
                     try:
                         return self.mailbox.send_message(self)
                     finally:

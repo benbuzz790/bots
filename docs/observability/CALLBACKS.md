@@ -129,7 +129,7 @@ class BotCallbacks(ABC):
 
 ### Callback Lifecycle
 
-One `bot.respond()` call invokes the callbacks in this order:
+For `AnthropicBot`, one `bot.respond()` call invokes the callbacks in this order:
 
 ```
 1.  on_respond_start(prompt)
@@ -149,9 +149,31 @@ One `bot.respond()` call invokes the callbacks in this order:
 
 A step that raises an exception reports `on_step_error(step_name, error)` instead of `on_step_complete`.
 
-`respond()` makes one API call and runs the tools that the reply asks for. It does not send the tool results back; the next `respond()` call does. Flows such as `fp.chain` or `fp.prompt_while` call `respond()` repeatedly, so the sequence repeats for each call.
+For `AnthropicBot`, `respond()` makes one API call and runs the tools that the reply asks for. It does not send the tool results back; the next `respond()` call does. Flows such as `fp.chain` or `fp.prompt_while` call `respond()` repeatedly, so the sequence repeats for each call.
 
-An API error is reported twice: first through `on_api_call_error`, then through `on_respond_error` when `respond()` fails. `ChatGPT_Bot` and `GeminiBot` can make more than one request inside one `respond()`, because they send tool results back themselves. Each extra request also reports `on_api_call_start`, and `on_api_call_error` if it fails.
+An API error is reported twice: first through `on_api_call_error`, then through `on_respond_error` when `respond()` fails.
+
+#### `ChatGPT_Bot` and `GeminiBot`
+
+These bots send tool results back themselves, so one `respond()` can make several requests. The order differs from the list above:
+
+```
+1.  on_respond_start(prompt)
+2.  on_api_call_start()                    # first request
+3.  on_step_start("build_messages") / on_step_complete("build_messages")
+4.  on_step_start("process_response")      # tool rounds run inside this step
+      on_tool_start(tool_name)             # for each tool call in this round
+      on_tool_complete(tool_name, result)  # or on_tool_error(tool_name, error)
+      on_api_call_start()                  # follow-up request with the tool results
+      ...                                  # repeats until a reply has no tool calls
+    on_step_complete("process_response")
+5.  on_api_call_complete()                 # once, after the final reply
+6.  on_respond_complete(response)          # or on_respond_error(error)
+```
+
+- Each request reports `on_api_call_start`, and `on_api_call_error` if it fails.
+- `on_api_call_complete` fires once per `respond()`, not once per request.
+- Tool rounds report no `execute_tools` step. That step appears only if the bot stops at its tool-round limit, which leaves the last reply's tool calls for `respond()` to run.
 
 ### Metadata Dictionary
 
@@ -181,6 +203,8 @@ def on_api_call_complete(self, metadata=None):
 ```
 
 These are the numbers of the API call that just finished, for this bot only. The same dict is available as `bot.last_metrics`. Use them in callbacks: they stay correct when several bots run at the same time.
+
+For `ChatGPT_Bot` and `GeminiBot`, `metrics` covers only the final request of a `respond()`. The earlier requests in a tool exchange are not in it, so a cost total built from `on_api_call_complete` is too low. For complete accounting, use the session totals (`metrics.get_total_cost(since_timestamp)`, `metrics.get_total_tokens(since_timestamp)`) or the per-bot totals (`metrics.get_bot_cost(bot_id)`, `metrics.get_bot_tokens(bot_id)`); see [Per-Bot Tracking](../observability_per_bot_tracking.md).
 
 `metrics.get_and_clear_last_metrics()` also returns the last recorded values, but from one slot shared by every bot in the process, and reading clears it. With concurrent bots it can return another bot's numbers. Use it only where a single bot runs. See [COST_TRACKING.md](COST_TRACKING.md) and [Per-Bot Tracking](../observability_per_bot_tracking.md).
 
@@ -624,7 +648,7 @@ def test_logging_callbacks(capsys):
 
 ### Example 1: Cost Tracking Callback
 
-Track and alert on API costs:
+Track and alert on API costs. With `ChatGPT_Bot` or `GeminiBot`, this misses the earlier requests of a tool exchange (see [Metadata Dictionary](#metadata-dictionary)); use the session or per-bot totals for exact figures.
 
 ```python
 from bots.observability.callbacks import BotCallbacks

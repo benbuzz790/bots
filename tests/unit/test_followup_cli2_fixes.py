@@ -18,7 +18,6 @@ import pytest
 
 import bots.dev.cli as cli_module
 import bots.flows.functional_prompts as fp
-import bots.utils.interrupt_handler as interrupt_handler
 from bots.dev.cli import CLIContext, DynamicFunctionalPromptHandler, SystemHandler, _broadcast_to_selected_leaves
 from bots.dev.decorators import _convert_string_to_type, toolify
 from bots.testing.mock_bot import MockBot
@@ -99,24 +98,34 @@ def test_broadcast_helper_reports_partial_failure_and_restores_position():
 # --- Ctrl+C reaches the worker thread -------------------------------------------------------
 
 
-class _InterruptingThread(threading.Thread):
-    """A thread whose join() raises KeyboardInterrupt a set number of times, like Ctrl+C in the caller."""
+class _Interrupts:
+    """Makes the caller's wait raise KeyboardInterrupt a set number of times, like Ctrl+C.
 
-    interrupts_left = 0
+    `before_raise`, if set, runs in the caller just before each simulated Ctrl+C.
+    """
 
-    def join(self, timeout=None):
-        if type(self).interrupts_left > 0 and self.is_alive():
-            type(self).interrupts_left -= 1
-            time.sleep(0.05)  # let the worker get going
-            raise KeyboardInterrupt()
-        return super().join(timeout)
+    def __init__(self):
+        self.interrupts_left = 0
+        self.before_raise = None
 
 
 @pytest.fixture
 def interrupting_threads(monkeypatch):
-    monkeypatch.setattr(interrupt_handler.threading, "Thread", _InterruptingThread)
-    yield _InterruptingThread
-    _InterruptingThread.interrupts_left = 0
+    control = _Interrupts()
+    original_wait = InterruptibleOperation._wait
+
+    def wait(self, timeout):
+        if control.interrupts_left > 0 and not self._done.is_set():
+            control.interrupts_left -= 1
+            if control.before_raise is not None:
+                control.before_raise(self)
+            else:
+                time.sleep(0.05)  # let the worker get going
+            raise KeyboardInterrupt()
+        return original_wait(self, timeout)
+
+    monkeypatch.setattr(InterruptibleOperation, "_wait", wait)
+    yield control
 
 
 def test_ctrl_c_is_raised_inside_the_worker_and_the_caller_waits(interrupting_threads):
@@ -161,15 +170,25 @@ def test_second_ctrl_c_says_the_operation_is_still_running(interrupting_threads,
         assert "STILL RUNNING" in capsys.readouterr().err
     finally:
         release.set()
-        threading.Thread.join(op._thread, 2)
+        op._thread.join(2)
 
 
 def test_result_is_not_returned_when_interrupt_arrives_as_the_worker_finishes(interrupting_threads):
+    # The worker is held until the caller is inside its wait, then allowed to finish, and
+    # only then does Ctrl+C arrive. No sleeps, so scheduling cannot change the order.
+    may_finish = threading.Event()
+
     def quick():
-        time.sleep(0.01)
+        assert may_finish.wait(5), "the caller never started waiting"
         return "done"
 
+    def finish_worker_then_interrupt(op):
+        may_finish.set()
+        op._thread.join(5)
+        assert op._done.is_set()
+
     interrupting_threads.interrupts_left = 1
+    interrupting_threads.before_raise = finish_worker_then_interrupt
     with pytest.raises(KeyboardInterrupt):
         InterruptibleOperation(check_interval=0.01).run(quick)
 

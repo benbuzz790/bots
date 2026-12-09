@@ -13,6 +13,7 @@ from typing import Optional
 # Import from the unified model registry
 from bots.foundation.model_registry import (
     MODEL_REGISTRY,
+    get_cache_discount,
     get_model_info,
     get_provider_discounts,
 )
@@ -234,8 +235,9 @@ def calculate_cost(
     cache_cost = 0.0
     if cache_creation_tokens > 0 or cache_read_tokens > 0:
         discounts = get_provider_discounts(provider)
-        # cache_discount is the fraction SAVED on cached reads (0.90 = pay 10% of input)
-        cache_discount = discounts.get("cache_discount", 0.9)  # Default 90% discount
+        # cache_discount is the fraction SAVED on cached reads (0.90 = pay 10% of input).
+        # It can depend on the model (older Gemini models save 75%).
+        cache_discount = get_cache_discount(provider, model)
         cache_creation_premium = discounts.get("cache_creation_premium", 1.0)
 
         if cache_creation_tokens > 0:

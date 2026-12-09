@@ -82,13 +82,17 @@ def test_setup_does_not_install_the_global_meter_provider():
 def test_reset_leaves_the_global_meter_provider_usable():
     metrics.setup_metrics(config=_config(), reader=InMemoryMetricReader())
     global_provider = otel_metrics.get_meter_provider()
-    global_provider.shutdown = MagicMock(side_effect=AssertionError("the global provider must not be shut down"))
+    # reset_metrics() and configure_metrics() swallow shutdown errors, so a raising mock
+    # would go unnoticed: check the calls instead.
+    shutdown = MagicMock()
+    global_provider.shutdown = shutdown
     try:
         metrics.reset_metrics()
         metrics.configure_metrics(config=_config(), reader=InMemoryMetricReader())
     finally:
         del global_provider.shutdown
 
+    shutdown.assert_not_called()
     assert otel_metrics.get_meter_provider() is global_provider
 
 

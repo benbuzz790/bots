@@ -21,10 +21,10 @@ All notable changes to this project will be documented in this file.
   - **Development:** black 26.12.0 and isort 9.0.2 are pinned in pre-commit, CI and `requirements-dev.txt`. The install test ignores optional imports.
 - Rewrote the README for clarity and brought the rest of the documentation in line with the code.
 - Fixed the code problems found by the documentation review (follow-up to #272):
-  - **Interrupts:** Ctrl+C can no longer leave tool calls without results. After `/load` or a restore from backup, Ctrl+C now reaches the worker thread, so the running tool call is cancelled and recorded. The CLI waits for the worker and says when a tool is still running; a second Ctrl+C stops waiting.
+  - **Interrupts:** Ctrl+C can no longer leave tool calls without results. After `/load` or a restore from backup, Ctrl+C now reaches the worker thread. The interrupt takes effect when the tool returns to Python code; the tool call is then cancelled and its result recorded. The CLI waits for the worker and says when a tool is still running. A second Ctrl+C stops waiting, but a tool that is blocked in native code (waiting on a subprocess, for example) keeps running and can still change files; it records its cancellation only when it resumes.
   - **Tracing:** `configure_exporter()` and `setup_tracing(config=...)` now reach bots that already exist. `BOTS_ENABLE_TRACING=false` turns default tracing off. `enable_tracing=False` also stops tool spans.
   - **Callbacks:** `on_api_call_start`, `on_api_call_error` and the `on_step_*` callbacks now fire. Parallel functional prompts keep the bot's callbacks; they can be called from several threads at once. `on_api_call_complete` metadata includes `metrics`.
-  - **Metrics:** response time and message-building time are recorded. Bots have a `bot_id` attribute (default `None`) that is passed to every metric and saved with the bot. Recording with `per_bot_only=True` does not add to the global totals again. `bot.last_metrics` holds the last call's numbers for that bot and thread.
+  - **Metrics:** response time and message-building time are recorded. Bots have a `bot_id` attribute (default `None`) that is passed to every metric and saved with the bot. Recording with `per_bot_only=True` does not add to the global totals again. `bot.last_metrics` holds the numbers of that bot's last call. It is one value per bot, not per thread: if two threads use the same bot, the later call overwrites the earlier one.
   - **Cost:** OpenAI and Gemini price cached tokens at the cache rate. Gemini thinking tokens count as output.
   - **Save:** every type of module global follows one rule. If it cannot be saved and a tool reads it, `save()` raises `ValueError`; otherwise it is left out.
   - **Tools:** a file passed to `add_tools` tags only its own top-level functions with its context.
@@ -38,7 +38,7 @@ All notable changes to this project will be documented in this file.
     - Exporter values other than `console`, `otlp` and `none` (for example `jaeger` or `prometheus`) log a warning and export nothing.
     - The Google cache discount is 90% (cached tokens cost 10% of the input price), not 75%.
     - Auto-stash includes untracked files (`git stash push -u`).
-    - `/load_stash` renames an existing file that differs from the stashed one to `<name>.before-stash`, so the stash applies and nothing is lost.
+    - `/load_stash` renames an existing untracked file that differs from the stashed copy to `<name>.before-stash`, so git can restore the stashed copy. This covers only untracked files in the stash. A conflict in a tracked file can still make the apply fail. A file whose bytes match the stashed copy is removed without a backup, even if its permissions differ.
 
 ## [3.0.0] - 2025-10-03
 

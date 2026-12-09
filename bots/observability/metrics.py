@@ -57,7 +57,7 @@ import logging
 import threading
 import time
 from contextlib import contextmanager
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from bots.observability.config import load_config_from_env
 
@@ -102,10 +102,12 @@ _custom_exporter: Optional[object] = None  # Store reference to custom exporter
 _last_recorded_metrics = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cost": 0.0, "duration": 0.0}
 _metrics_lock = threading.Lock()  # Lock for thread-safe metrics updates
 
-# The capture started by capture_call_metrics() in the current thread/context, if any.
-# A ContextVar, so concurrent bots (one per thread) never write into each other's capture.
-_call_capture: "contextvars.ContextVar[Optional[Dict[str, float]]]" = contextvars.ContextVar(
-    "bots_metrics_call_capture", default=None
+# The captures opened by capture_call_metrics() in the current thread/context, innermost
+# last. A ContextVar, so concurrent bots (one per thread) never write into each other's
+# captures. Each entry is (values, owner); owner is None for a caller's capture and the
+# bot for the capture a bot opens around its own API call.
+_call_captures: "contextvars.ContextVar[Tuple[Tuple[Dict[str, float], Any], ...]]" = contextvars.ContextVar(
+    "bots_metrics_call_captures", default=()
 )
 
 
@@ -114,7 +116,7 @@ def _empty_metrics() -> Dict[str, float]:
 
 
 @contextmanager
-def capture_call_metrics() -> Iterator[Dict[str, float]]:
+def capture_call_metrics(owner: Any = None) -> Iterator[Dict[str, float]]:
     """Collect what is recorded inside the ``with`` block, in this thread only.
 
     Yields a dict with the keys input_tokens, output_tokens, cached_tokens, cost and
@@ -122,7 +124,13 @@ def capture_call_metrics() -> Iterator[Dict[str, float]]:
     the last call's). Unlike get_and_clear_last_metrics(), the dict belongs to the caller:
     another bot recording at the same time in another thread does not change it.
 
-    Bot uses this around each API call and keeps the result in ``bot.last_metrics``.
+    Captures nest. A capture opened with no ``owner`` (the usual case in your code)
+    receives everything recorded inside it, including what bots record in their own
+    captures. A capture opened with an ``owner`` (Bot does this around each API call,
+    with itself as the owner) receives only what is recorded while it is the innermost
+    owned capture: if a tool in that call makes another bot respond, the other bot's
+    usage goes to the other bot's capture and to the caller's captures, not to this one.
+    Every value is added to each capture once.
 
     Example:
         >>> with capture_call_metrics() as usage:
@@ -130,23 +138,32 @@ def capture_call_metrics() -> Iterator[Dict[str, float]]:
         >>> usage["input_tokens"], usage["cost"]
     """
     captured = _empty_metrics()
-    token = _call_capture.set(captured)
+    token = _call_captures.set(_call_captures.get() + ((captured, owner),))
     try:
         yield captured
     finally:
-        _call_capture.reset(token)
+        _call_captures.reset(token)
 
 
 def _capture(**values: float) -> None:
-    """Add token/cost values to the active capture; duration replaces the previous one."""
-    captured = _call_capture.get()
-    if captured is None:
+    """Add token/cost values to the active captures; duration replaces the previous one.
+
+    Values go to every capture without an owner, and to the innermost capture with one.
+    """
+    captures = _call_captures.get()
+    if not captures:
         return
-    for key, value in values.items():
-        if key == "duration":
-            captured[key] = value
-        else:
-            captured[key] = captured.get(key, 0) + value
+    owned_seen = False
+    for captured, owner in reversed(captures):
+        if owner is not None:
+            if owned_seen:
+                continue
+            owned_seen = True
+        for key, value in values.items():
+            if key == "duration":
+                captured[key] = value
+            else:
+                captured[key] = captured.get(key, 0) + value
 
 
 # Metrics history for session tracking (global)
@@ -707,7 +724,8 @@ def record_response_time(duration: float, provider: str, model: str, success: bo
         success: Whether the response was successful
         bot_id: Optional bot identifier for per-bot tracking
     """
-    if not _initialized or _response_time_histogram is None:
+    histogram = _response_time_histogram  # read once: configure_metrics() may replace it
+    if not _initialized or histogram is None:
         return
 
     attributes = {
@@ -719,7 +737,7 @@ def record_response_time(duration: float, provider: str, model: str, success: bo
     if bot_id:
         attributes["bot_id"] = bot_id
 
-    _response_time_histogram.record(duration, attributes=attributes)
+    histogram.record(duration, attributes=attributes)
 
 
 def record_api_call(duration: float, provider: str, model: str, status: str = "success", bot_id: Optional[str] = None):
@@ -755,11 +773,12 @@ def record_api_call(duration: float, provider: str, model: str, status: str = "s
     if bot_id:
         attributes["bot_id"] = bot_id
 
-    if _api_call_duration_histogram is not None:
-        _api_call_duration_histogram.record(duration, attributes=attributes)
+    histogram, counter = _api_call_duration_histogram, _api_calls_counter  # read once
+    if histogram is not None:
+        histogram.record(duration, attributes=attributes)
 
-    if _api_calls_counter is not None:
-        _api_calls_counter.add(1, attributes=attributes)
+    if counter is not None:
+        counter.add(1, attributes=attributes)
 
 
 def record_tool_execution(duration: float, tool_name: str, success: bool = True, bot_id: Optional[str] = None):
@@ -782,11 +801,12 @@ def record_tool_execution(duration: float, tool_name: str, success: bool = True,
     if bot_id:
         attributes["bot_id"] = bot_id
 
-    if _tool_execution_duration_histogram is not None:
-        _tool_execution_duration_histogram.record(duration, attributes=attributes)
+    histogram, counter = _tool_execution_duration_histogram, _tool_calls_counter  # read once
+    if histogram is not None:
+        histogram.record(duration, attributes=attributes)
 
-    if _tool_calls_counter is not None:
-        _tool_calls_counter.add(1, attributes=attributes)
+    if counter is not None:
+        counter.add(1, attributes=attributes)
 
 
 def record_message_building(duration: float, provider: str, model: str, bot_id: Optional[str] = None):
@@ -798,7 +818,8 @@ def record_message_building(duration: float, provider: str, model: str, bot_id: 
         model: Model name
         bot_id: Optional bot identifier for per-bot tracking
     """
-    if not _initialized or _message_building_duration_histogram is None:
+    histogram = _message_building_duration_histogram  # read once: configure_metrics() may replace it
+    if not _initialized or histogram is None:
         return
 
     attributes = {
@@ -809,7 +830,7 @@ def record_message_building(duration: float, provider: str, model: str, bot_id: 
     if bot_id:
         attributes["bot_id"] = bot_id
 
-    _message_building_duration_histogram.record(duration, attributes=attributes)
+    histogram.record(duration, attributes=attributes)
 
 
 def record_tokens(
@@ -870,7 +891,10 @@ def record_tokens(
             _bot_metrics[bot_id]["last_metrics"]["cached_tokens"] = cached_tokens
             _bot_metrics[bot_id]["history"].append((time.time(), input_tokens, output_tokens, cached_tokens, 0.0))
 
-    if not _initialized or _tokens_used_counter is None:
+    # Read the counter once. configure_metrics() may replace the instruments at any time;
+    # this call then finishes on the old (shut down) instrument instead of failing midway.
+    counter = _tokens_used_counter
+    if not _initialized or counter is None:
         return
 
     attributes_base = {
@@ -883,16 +907,16 @@ def record_tokens(
 
     # Record input tokens
     attributes_input = {**attributes_base, "token_type": "input"}
-    _tokens_used_counter.add(input_tokens, attributes=attributes_input)
+    counter.add(input_tokens, attributes=attributes_input)
 
     # Record output tokens
     attributes_output = {**attributes_base, "token_type": "output"}
-    _tokens_used_counter.add(output_tokens, attributes=attributes_output)
+    counter.add(output_tokens, attributes=attributes_output)
 
     # Record cached tokens if provided
     if cached_tokens > 0:
         attributes_cached = {**attributes_base, "token_type": "cached"}
-        _tokens_used_counter.add(cached_tokens, attributes=attributes_cached)
+        counter.add(cached_tokens, attributes=attributes_cached)
 
 
 def record_cost(cost: float, provider: str, model: str, bot_id: Optional[str] = None, per_bot_only: bool = False):
@@ -951,11 +975,12 @@ def record_cost(cost: float, provider: str, model: str, bot_id: Optional[str] = 
     if bot_id:
         attributes["bot_id"] = bot_id
 
-    if _cost_histogram is not None:
-        _cost_histogram.record(cost, attributes=attributes)
+    histogram, counter = _cost_histogram, _cost_counter  # read once
+    if histogram is not None:
+        histogram.record(cost, attributes=attributes)
 
-    if _cost_counter is not None:
-        _cost_counter.add(cost, attributes=attributes)
+    if counter is not None:
+        counter.add(cost, attributes=attributes)
 
 
 def record_error(error_type: str, provider: str, operation: str, bot_id: Optional[str] = None):
@@ -967,7 +992,8 @@ def record_error(error_type: str, provider: str, operation: str, bot_id: Optiona
         operation: Operation that failed (e.g., "respond", "api_call")
         bot_id: Optional bot identifier for per-bot tracking
     """
-    if not _initialized or _errors_counter is None:
+    counter = _errors_counter  # read once: configure_metrics() may replace it
+    if not _initialized or counter is None:
         return
 
     attributes = {
@@ -979,7 +1005,7 @@ def record_error(error_type: str, provider: str, operation: str, bot_id: Optiona
     if bot_id:
         attributes["bot_id"] = bot_id
 
-    _errors_counter.add(1, attributes=attributes)
+    counter.add(1, attributes=attributes)
 
 
 def record_tool_failure(tool_name: str, error_type: str, bot_id: Optional[str] = None):
@@ -990,7 +1016,8 @@ def record_tool_failure(tool_name: str, error_type: str, bot_id: Optional[str] =
         error_type: Type of error (exception class name)
         bot_id: Optional bot identifier for per-bot tracking
     """
-    if not _initialized or _tool_failures_counter is None:
+    counter = _tool_failures_counter  # read once: configure_metrics() may replace it
+    if not _initialized or counter is None:
         return
 
     attributes = {
@@ -1001,7 +1028,7 @@ def record_tool_failure(tool_name: str, error_type: str, bot_id: Optional[str] =
     if bot_id:
         attributes["bot_id"] = bot_id
 
-    _tool_failures_counter.add(1, attributes=attributes)
+    counter.add(1, attributes=attributes)
 
 
 def get_and_clear_last_metrics(bot_id: Optional[str] = None):

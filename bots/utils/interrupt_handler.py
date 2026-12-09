@@ -15,16 +15,20 @@ T = TypeVar("T")
 STILL_RUNNING_NOTICE_SECONDS = 2.0
 
 
-def _raise_in_thread(thread: threading.Thread, exc_type: type) -> bool:
+def _raise_in_thread(thread: threading.Thread, exc_type: type, done: threading.Event) -> bool:
     """Ask the interpreter to raise exc_type inside another thread.
 
     The exception arrives when that thread next runs Python bytecode, which is the same
     rule as for Ctrl+C on the main thread: a blocking C call has to return first.
 
+    `done` is the worker's own completion event. It decides whether the worker is still
+    running, not `thread.is_alive()`: on CPython 3.12 a Ctrl+C that interrupts
+    `Thread.join()` can leave the thread marked as stopped while its function still runs.
+
     Returns:
-        bool: True if the request was accepted (the thread is alive).
+        bool: True if the request was accepted (the worker has not finished).
     """
-    if thread.ident is None or not thread.is_alive():
+    if thread.ident is None or done.is_set():
         return False
     return ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread.ident), ctypes.py_object(exc_type)) == 1
 
@@ -43,6 +47,10 @@ class InterruptibleOperation:
         self._result = None
         self._exception = None
         self._thread = None
+        # Set by the worker itself when its function has returned or raised. Waits use
+        # this, not Thread.join()/is_alive(): a Ctrl+C during join() can leave the thread
+        # marked as stopped while the function is still running.
+        self._done = threading.Event()
 
     def run(self, func: Callable[..., T], *args, **kwargs) -> T:
         """Run a function in a way that can be interrupted with Ctrl-C.
@@ -69,6 +77,8 @@ class InterruptibleOperation:
         self._result = None
         self._exception = None
         self._interrupted = False
+        done = threading.Event()
+        self._done = done
 
         # Run the function in a separate thread
         def target():
@@ -86,24 +96,29 @@ class InterruptibleOperation:
             """
             try:
                 try:
-                    self._result = func(*args, **kwargs)
-                except (Exception, KeyboardInterrupt) as e:
-                    self._exception = e
+                    try:
+                        self._result = func(*args, **kwargs)
+                    except (Exception, KeyboardInterrupt) as e:
+                        self._exception = e
+                finally:
+                    done.set()
             except KeyboardInterrupt:
                 # A forwarded Ctrl+C that arrived after func had already finished.
-                pass
+                done.set()
 
         self._thread = threading.Thread(target=target, daemon=True)
         self._thread.start()
 
         # Wait for completion, checking for interrupts periodically
-        while self._thread.is_alive():
+        while not done.is_set():
             try:
-                self._thread.join(timeout=self.check_interval)
+                self._wait(self.check_interval)
             except KeyboardInterrupt:
                 self._interrupted = True
                 self._stop_worker()
                 break
+        # The function has finished; the thread only has to unwind now.
+        self._thread.join()
 
         if self._interrupted:
             if isinstance(self._exception, KeyboardInterrupt):
@@ -118,6 +133,16 @@ class InterruptibleOperation:
 
         return self._result
 
+    def _wait(self, timeout: float) -> bool:
+        """Wait up to `timeout` seconds for the worker's function to finish.
+
+        A Ctrl+C in the calling thread raises KeyboardInterrupt from here.
+
+        Returns:
+            bool: True if the function has finished.
+        """
+        return self._done.wait(timeout)
+
     def _stop_worker(self) -> None:
         """Forward Ctrl+C to the worker thread and wait until it has stopped.
 
@@ -125,14 +150,14 @@ class InterruptibleOperation:
             KeyboardInterrupt: If the user presses Ctrl+C again while the worker is
                 still running. The message says that the operation continues.
         """
-        _raise_in_thread(self._thread, KeyboardInterrupt)
+        _raise_in_thread(self._thread, KeyboardInterrupt, self._done)
         waited = 0.0
         told = False
         try:
-            while self._thread.is_alive():
-                self._thread.join(timeout=self.check_interval)
+            while not self._done.is_set():
+                self._wait(self.check_interval)
                 waited += self.check_interval
-                if not told and waited >= STILL_RUNNING_NOTICE_SECONDS and self._thread.is_alive():
+                if not told and waited >= STILL_RUNNING_NOTICE_SECONDS and not self._done.is_set():
                     told = True
                     print(
                         "\nInterrupt sent. The current tool call is still running; waiting for it to stop. "

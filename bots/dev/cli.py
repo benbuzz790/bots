@@ -165,6 +165,10 @@ def _broadcast_to_selected_leaves(
     Returns:
         (responses, failures). responses has one entry per leaf: the final response, or None
         if the pattern failed there. failures lists (leaf number, error text), numbered from 1.
+
+    Some patterns (branch, for example) catch a failed step themselves and return None for
+    its node instead of raising. A None node therefore counts as a failure; an empty response
+    with a real node is a success.
     """
     original_conversation = bot.conversation
     responses: List[Optional[str]] = []
@@ -178,10 +182,23 @@ def _broadcast_to_selected_leaves(
                 responses.append(None)
                 failures.append((number, f"{type(e).__name__}: {e}"))
                 continue
-            final = result[0] if isinstance(result, tuple) and len(result) == 2 else None
-            if isinstance(final, list):
-                final = next((r for r in reversed(final) if r), None)
-            responses.append(final)
+            if not (isinstance(result, tuple) and len(result) == 2):
+                responses.append(None)
+                failures.append((number, f"the pattern returned {type(result).__name__}, not (responses, nodes)"))
+                continue
+            response_part, node_part = result
+            if isinstance(node_part, list):
+                pairs = list(zip(response_part or [], node_part))
+                failed = sum(1 for _, node in pairs if node is None) + max(0, len(node_part) - len(pairs))
+                succeeded = [response for response, node in pairs if node is not None]
+                if failed:
+                    failures.append((number, f"{failed} of {len(node_part)} steps failed (see the log)"))
+                responses.append(succeeded[-1] if succeeded else None)
+            elif node_part is None:
+                responses.append(None)
+                failures.append((number, "the pattern failed (see the log)"))
+            else:
+                responses.append(response_part)
     finally:
         bot.conversation = original_conversation
     return responses, failures
@@ -274,34 +291,68 @@ def _init_colors(color_mode: str = "auto"):
 _init_colors("auto")
 
 
-def _move_aside_files_blocking_stash(stash_ref: str) -> List[Tuple[str, str]]:
+def _parents_stay_in_tree(root: str, relative: str) -> bool:
+    """True if every directory between root and the file is a real directory inside root.
+
+    os.path.isfile and os.remove follow symlinks in the parent directories. If a parent of a
+    stashed path is a symlink, the "same" path can name a file outside the working tree, and
+    git will refuse that path anyway. Such paths must not be removed or renamed.
+
+    Args:
+        root: The working tree root.
+        relative: The stashed path, relative to root, with "/" separators.
+
+    Returns:
+        bool: False if a parent is a symlink or resolves outside root.
+    """
+    real_root = os.path.realpath(root)
+    current = root
+    for part in relative.split("/")[:-1]:
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            return False
+        if not os.path.isdir(current):
+            return True  # nothing exists below here, so nothing will be touched
+        real = os.path.realpath(current)
+        if os.path.commonpath([real_root, real]) != real_root:
+            return False
+    return True
+
+
+def _move_aside_files_blocking_stash(stash_ref: str, moved: Optional[List[Tuple[str, str]]] = None) -> List[Tuple[str, str]]:
     """Clear the way for the untracked files a stash holds.
 
     A stash made with `git stash push -u` keeps untracked files in a third parent commit.
     `git stash apply` fails, and applies nothing, if one of those files already exists in the
     working directory. For each such file: an identical copy is removed (git writes it back),
-    and a different one is renamed to `<name>.before-stash` so nothing is lost.
+    and a different one is renamed to `<name>.before-stash` so nothing is lost. A path with a
+    symlinked parent directory is left alone (git rejects that path anyway).
 
     Args:
         stash_ref: The stash to apply, e.g. "stash@{0}".
+        moved: Optional list to record renames in as they happen, so a caller still knows
+            about them if a later step raises.
 
     Returns:
         List of (original path, backup path) for the files that were renamed.
     """
     import subprocess
 
+    if moved is None:
+        moved = []
     untracked_commit = f"{stash_ref}^3"
     has_untracked = subprocess.run(["git", "rev-parse", "--verify", "--quiet", untracked_commit], capture_output=True)
     if has_untracked.returncode != 0:
-        return []
+        return moved
     top_level = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True)
     root = top_level.stdout.strip()
     listing = subprocess.run(["git", "ls-tree", "-r", "-z", "--name-only", untracked_commit], capture_output=True, check=True)
-    moved = []
     for raw_path in listing.stdout.split(b"\0"):
         if not raw_path:
             continue
         relative = raw_path.decode("utf-8", errors="surrogateescape")
+        if not _parents_stay_in_tree(root, relative):
+            continue
         target = os.path.join(root, relative)
         if not os.path.isfile(target):
             continue
@@ -319,6 +370,14 @@ def _move_aside_files_blocking_stash(stash_ref: str) -> List[Tuple[str, str]]:
         os.replace(target, backup)
         moved.append((relative, os.path.relpath(backup, root).replace(os.sep, "/")))
     return moved
+
+
+def _moved_aside_note(moved_aside: List[Tuple[str, str]]) -> str:
+    """Text listing the files renamed before a stash apply, for the /load_stash reply."""
+    if not moved_aside:
+        return ""
+    kept = "\n".join(f"  {original} -> {backup}" for original, backup in moved_aside)
+    return f"\nThese files were renamed before the apply; their previous version is kept here:\n{kept}"
 
 
 def create_auto_stash() -> str:
@@ -2069,6 +2128,7 @@ class SystemHandler:
             return "Usage: /load_stash <stash_name_or_index>"
 
         stash_identifier = args[0]
+        moved_aside: List[Tuple[str, str]] = []
 
         try:
             # First, get the list of stashes
@@ -2097,8 +2157,9 @@ class SystemHandler:
                 return f"Stash '{stash_identifier}' not found"
 
             # A stash made with -u also holds untracked files. Git refuses to apply it while
-            # a file of the same name exists, so move those out of the way first.
-            moved_aside = _move_aside_files_blocking_stash(stash_to_apply)
+            # a file of the same name exists, so move those out of the way first. The list
+            # fills as files move, so the error paths below can report them too.
+            _move_aside_files_blocking_stash(stash_to_apply, moved_aside)
 
             # Apply the stash
             subprocess.run(["git", "stash", "apply", stash_to_apply], check=True, capture_output=True)
@@ -2110,9 +2171,9 @@ class SystemHandler:
             return message
 
         except subprocess.CalledProcessError as e:
-            return f"Git error: {e.stderr.decode() if e.stderr else str(e)}"
+            return f"Git error: {e.stderr.decode() if e.stderr else str(e)}" + _moved_aside_note(moved_aside)
         except Exception as e:
-            return f"Error loading stash: {str(e)}"
+            return f"Error loading stash: {str(e)}" + _moved_aside_note(moved_aside)
 
     def add_tool(self, bot: Bot, context: CLIContext, args: List[str]) -> str:
         """Add a tool to the bot from a Python file or module.

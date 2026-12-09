@@ -699,14 +699,20 @@ def _convert_to_union_member(value, members):
     priority = {bool: 0, int: 1, float: 2}
     ordered = sorted((m for m in members if m is not str), key=lambda m: priority.get(runtime_type(m), 3))
     for member in ordered:
-        if member is bool and value.strip().lower() not in ("true", "false"):
-            continue
+        candidate = value
+        if member is bool:
+            word = value.strip().lower()
+            if word not in ("true", "false"):
+                continue
+            # Pass the bare word: the converter does not strip, and bool(" false ") is True.
+            candidate = word
         try:
-            converted = _convert_string_to_type(value, member)
+            converted = _convert_string_to_type(candidate, member)
         except (ValueError, TypeError, SyntaxError):
             continue
-        # bool is a subclass of int: do not let int("...") results pass as bool or the reverse
-        if is_instance(converted, member) and not isinstance(converted, str):
+        # A plain str back means the member did not convert the value. A str subclass
+        # (e.g. a member of `class Mode(str, Enum)`) is a real conversion.
+        if is_instance(converted, member) and type(converted) is not str:
             return converted
     return value
 

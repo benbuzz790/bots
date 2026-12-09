@@ -914,6 +914,10 @@ export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
 
 The agent or collector adds the provider's credentials and converts the trace format. The framework does not set a custom ID generator, so send X-Ray traces through the collector, not through an in-process X-Ray exporter.
 
+### Using your application's own tracer provider
+
+If your application installs its own global tracer provider (`trace.set_tracer_provider(...)`) before it imports `bots`, bots uses that provider: bot spans go to your exporters, and bots does not replace or remove your provider. If you then call `setup_tracing(config)`, `setup_tracing(exporter=...)` or `configure_exporter(...)`, bot spans go to a separate provider with that setup, and your global provider still serves the rest of your application.
+
 ### Custom exporters
 
 To use any other OpenTelemetry span exporter in the same process, pass it to `configure_exporter`:
@@ -926,7 +930,7 @@ from my_backend import MySpanExporter  # any opentelemetry SpanExporter
 configure_exporter(exporter=MySpanExporter())
 ```
 
-`setup_tracing(exporter=MySpanExporter())` does the same. Both can be called at any time, also after `import bots` and after bots exist: spans that start after the call go to the new exporter. Each call replaces the previous setup, so the earlier exporter gets no more spans. `configure_exporter("otlp", endpoint="http://collector:4317")` switches between the built-in exporters in the same way.
+`setup_tracing(exporter=MySpanExporter())` does the same. Both can be called at any time, also after `import bots` and after bots exist: spans that start after the call go to the new exporter. Each call replaces the previous setup and shuts the old tracer provider down, which also shuts down its exporter. If you pass the same exporter object again, it is kept running. `configure_exporter("otlp", endpoint="http://collector:4317")` switches between the built-in exporters in the same way.
 
 A custom exporter is attached with a `SimpleSpanProcessor`, which exports each span when it ends. To batch spans, or to keep the configured exporter and add a second one, add a processor to the active provider instead:
 

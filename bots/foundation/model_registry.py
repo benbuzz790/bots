@@ -25,12 +25,37 @@ PROVIDER_DISCOUNTS = {
         "batch_discount": 0.50,  # 50% on both input and output
     },
     "google": {
-        # Cached tokens cost 10% of the input price (e.g. gemini-2.5-flash-lite $0.01 vs $0.10,
-        # gemini-3-flash-preview $0.05 vs $0.50): ai.google.dev/gemini-api/docs/pricing, Dec 2026.
+        # Gemini 2.5 and later: cached tokens cost 10% of the input price (e.g.
+        # gemini-2.5-flash-lite $0.01 vs $0.10, gemini-3-flash-preview $0.05 vs $0.50):
+        # ai.google.dev/gemini-api/docs/pricing, Dec 2026.
         "cache_discount": 0.90,
+        # Gemini 2.0 and 1.5 were priced at 25% of input for cache reads (e.g. gemini-2.0-flash
+        # $0.025 vs $0.10). The current page no longer lists them, so this keeps their rate.
+        "cache_discount_by_prefix": {"gemini-1.": 0.75, "gemini-2.0": 0.75},
         "batch_discount": 0.50,  # 50% on both input and output
     },
 }
+
+
+def get_cache_discount(provider: str, model: str) -> float:
+    """Fraction saved on cache reads for a model (0.90 = cache reads cost 10% of input).
+
+    Uses the provider's ``cache_discount`` unless a ``cache_discount_by_prefix`` entry
+    matches the model ID; the longest matching prefix wins.
+
+    Args:
+        provider: Provider name (anthropic, openai, google)
+        model: Model ID
+
+    Returns:
+        float: The discount; 0.9 if the provider is unknown.
+    """
+    discounts = PROVIDER_DISCOUNTS.get(provider, {})
+    by_prefix = discounts.get("cache_discount_by_prefix", {})
+    matches = [prefix for prefix in by_prefix if model.startswith(prefix)]
+    if matches:
+        return by_prefix[max(matches, key=len)]
+    return discounts.get("cache_discount", 0.9)
 
 
 def get_model_info(model: str) -> Optional[Dict[str, Any]]:

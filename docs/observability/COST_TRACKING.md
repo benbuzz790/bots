@@ -55,7 +55,7 @@ cache_cost = (cache_read_tokens     / 1_000_000) * input_price * (1 - cache_disc
 |----------|--------------------|---------------------|---------------------------------|
 | Anthropic | 90% | 1.25x | read $0.30, write $3.75 per 1M |
 | OpenAI | 50% | none | read $1.50 per 1M |
-| Google | 90% | none | read $0.30 per 1M |
+| Google | 90% (75% for Gemini 2.0 and 1.5) | none | read $0.30 per 1M ($0.75 for Gemini 2.0 and 1.5) |
 
 A cache read is cheaper than normal input. A cache write is more expensive on Anthropic, so caching pays off from the second request.
 
@@ -518,7 +518,8 @@ for task in tasks:
 
 ### Google (Gemini)
 
-- Cache reads cost 10% of the input price (Google's price list, December 2026).
+- Cache reads cost 10% of the input price for Gemini 2.5 and later (Google's price list, December 2026).
+- For Gemini 2.0 and 1.5 models, cache reads cost 25% of the input price. Google's current page no longer lists these models, so the cost calculator keeps the rate they had. The rule is in `PROVIDER_DISCOUNTS["google"]["cache_discount_by_prefix"]`; `get_cache_discount(provider, model)` returns the discount for a model.
 - `GeminiBot` reads the cached token count from each response, and the recorded cost includes the discount. The hourly storage price of explicit caches is not recorded.
 
 ---

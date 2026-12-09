@@ -70,7 +70,7 @@ The check is `_defined_in(obj, namespace, name, source)`:
 
 ### A file: `_add_tools_from_file(path)`
 
-The handler reads the file, executes it in a new module (with the file's directory on `sys.path` during execution), and adds each function that has a top-level `def` in the file and a name that does not start with an underscore. A path that does not exist raises `FileNotFoundError`. Other failures raise `ModuleLoadError`. Catch both.
+The handler reads the file, executes it in a new module (with the file's directory on `sys.path` during execution), and adds each function that has a top-level `def` in the file and a name that does not start with an underscore. An `async def` is skipped: `exec_requests` calls tools without awaiting them, so an async tool would never run. A path that does not exist raises `FileNotFoundError`. Other failures raise `ModuleLoadError`. Catch both.
 
 ### A module: `_add_tools_from_module(module)`
 
@@ -97,7 +97,7 @@ Providers reject a conversation where a tool call has no result. So an interrupt
 - `exec_requests` stores each result by the index of its call as soon as the tool returns. On `KeyboardInterrupt` it keeps the stored results, adds a "Cancelled by user (Ctrl+C)" error result for every other call, puts the list in `self.results`, and raises the interrupt again.
 - Cancellation results are built from the call's identity only. The arguments are not parsed, so a call with malformed arguments still gets a result.
 - `Bot._cvsn_respond` attaches those results to the conversation node that holds the calls, then lets the interrupt continue to the caller. This also covers an interrupt before any tool starts (for example, in a callback): every call is then cancelled without running.
-- An interrupt can also arrive after the last tool returned but before the results are on the conversation. The handler keeps the per-index results in `_recorded` while it runs, and `ToolHandler.store_interrupted_results(node)` rebuilds the full list from it: finished tools keep their real results, and nothing is run twice. Storing is idempotent. All three providers store results inside the same guard, and `ToolHandler.exec_requests_for(node)` does both steps (run, then store on `node`) for code that wants them together.
+- An interrupt can also arrive after the last tool returned but before the results are on the conversation. The handler keeps the per-index results in `_recorded` while it runs, and `ToolHandler.store_interrupted_results(node)` rebuilds the full list from it: finished tools keep their real results, and nothing is run twice. Each `exec_requests` run also registers its own requests and results, and recovery picks the run whose requests are the calls on `node`. So if a tool makes the bot respond again (a nested run on the same handler), an interrupt in the outer run still answers the outer calls. Storing is idempotent. All three providers store results inside the same guard, and `ToolHandler.exec_requests_for(node)` does both steps (run, then store on `node`) for code that wants them together.
 
 Tool spans (`tools.execute_all` and one span per tool) follow the owning bot: a bot created with `enable_tracing=False` creates none.
 
@@ -137,7 +137,7 @@ When `respond` runs in a worker thread, as it does in the CLI after `/load` or a
 One rule covers every value that goes to dill as a `__pickled_value__`. If dill cannot store it either (a lock, a generator or an open connection, for example), the result depends on whether a tool uses it:
 
 - If no function in the module reads the global, it is left out.
-- If a function in the module reads it, `save()` raises `ValueError` and names the global. The fix is to make the value JSON- or pickle-friendly, or to build it inside the tool.
+- If a function in the module reads it, `save()` raises `ValueError` and names the global. Only real global reads count (including reads in nested functions): an attribute with the same name, as in `DATA.items()` next to a global `items`, is not a read. The fix is to make the value JSON- or pickle-friendly, or to build it inside the tool.
 
 A failed dill of a callable prints a warning and the save continues: step 4 of the load recreates the functions that the source defines.
 
@@ -210,3 +210,4 @@ class ModuleLoadError(ToolHandlerError): ...    # A file or module could not be 
 | The save rule for non-JSON globals of every type | `tests/unit/test_followup_save_globals.py` |
 | Ctrl+C before results are stored, tool spans and `enable_tracing`, top-level names in files | `tests/unit/test_followup_batch3_tools.py` |
 | Ctrl+C in a worker thread, `@toolify` unions | `tests/unit/test_followup_cli2_fixes.py` |
+| Ctrl+C after a nested run, async functions in files, global reads for the save rule | `tests/unit/test_review273_base.py` |
