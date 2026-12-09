@@ -10,8 +10,10 @@ import os
 import re
 import sys
 import textwrap
+import time
 import types
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple, Type
@@ -67,6 +69,64 @@ try:
 except ImportError:
     METRICS_AVAILABLE = False
     metrics = None
+
+
+def _metrics_bot_id(bot: Any) -> Optional[str]:
+    """The bot's ``bot_id`` for per-bot metrics, or None if per-bot tracking is off for it."""
+    return getattr(bot, "bot_id", None) or None
+
+
+def _provider_and_model(bot: Any) -> Tuple[str, str]:
+    """(provider, model id) of a bot, as strings, for metric attributes and callback metadata."""
+    engine = getattr(bot, "model_engine", None)
+    provider = getattr(engine, "provider", None) or "unknown"
+    model = getattr(engine, "value", None) or str(engine)
+    return str(provider), str(model)
+
+
+def notify_callbacks(bot: Any, event: str, *args: Any, **kwargs: Any) -> None:
+    """Call ``bot.callbacks.<event>(*args, **kwargs)`` if the bot has callbacks.
+
+    A callback that raises an Exception is logged and ignored: observers must not
+    break the bot. KeyboardInterrupt is not caught.
+    """
+    callbacks = getattr(bot, "callbacks", None)
+    if not callbacks:
+        return
+    try:
+        getattr(callbacks, event)(*args, **kwargs)
+    except Exception as e:
+        logger.warning(f"Callback {event} failed: {e}")
+
+
+@contextmanager
+def bot_step(bot: Any, step_name: str, **metadata: Any):
+    """Report one processing step of ``bot`` to its callbacks.
+
+    Calls on_step_start, then on_step_complete (metadata gains ``duration``) or
+    on_step_error. The "build_messages" step also records the
+    ``bot.message_building_duration`` metric. Mailboxes wrap message building in
+    ``with bot_step(bot, "build_messages"):``; the Bot class wraps
+    "process_response" and "execute_tools" itself.
+    """
+    meta = dict(metadata)
+    notify_callbacks(bot, "on_step_start", step_name, metadata=dict(meta))
+    start = time.time()
+    try:
+        yield
+    except Exception as e:
+        meta["duration"] = time.time() - start
+        notify_callbacks(bot, "on_step_error", step_name, e, metadata=meta)
+        raise
+    duration = time.time() - start
+    if step_name == "build_messages" and METRICS_AVAILABLE and metrics:
+        try:
+            provider, model = _provider_and_model(bot)
+            metrics.record_message_building(duration, provider, model, bot_id=_metrics_bot_id(bot))
+        except Exception as e:
+            logger.warning(f"Failed to record message building metric: {e}")
+    meta["duration"] = duration
+    notify_callbacks(bot, "on_step_complete", step_name, metadata=meta)
 
 
 """Core foundation classes for the bots framework.
@@ -667,6 +727,7 @@ class ToolHandler(ABC):
         self.results: List[Dict[str, Any]] = []
         self.modules: Dict[str, ModuleContext] = {}
         self.tool_registry: Dict[str, Dict[str, Any]] = {}  # For lazy-loading tools
+        self._recorded: Dict[int, Dict[str, Any]] = {}  # results by request index during exec_requests
 
     @staticmethod
     def _clean_decorator_source(source):
@@ -903,6 +964,74 @@ class ToolHandler(ABC):
         self.requests = self.generate_request_schema(response)
         return self.requests
 
+    def _metrics_bot_id(self) -> Optional[str]:
+        """bot_id of the bot that owns this handler, for per-bot metrics (None if not set)."""
+        return _metrics_bot_id(getattr(self, "bot", None))
+
+    def _tool_tracing_enabled(self) -> bool:
+        """Whether exec_requests creates spans (tools.execute_all and one per tool).
+
+        A handler that belongs to a bot follows that bot's tracing setting, so a bot built
+        with enable_tracing=False emits no spans at all. A handler without a bot follows the
+        global tracing configuration.
+        """
+        if not (TRACING_AVAILABLE and tracer):
+            return False
+        bot = getattr(self, "bot", None)
+        if bot is None:
+            return True
+        return bool(getattr(bot, "_tracing_enabled", True))
+
+    def exec_requests_for(self, calls_node: "ConversationNode") -> List[Dict[str, Any]]:
+        """Run the pending requests and attach a result for every call to calls_node.
+
+        Use this instead of exec_requests() followed by _add_tool_results(): it leaves no
+        point at which Ctrl+C can strike after the tools ran but before their results are on
+        the conversation. Whenever KeyboardInterrupt arrives (before the first tool, between
+        tools, or while the results are being stored), the node ends up with the results of
+        the tools that finished and a cancellation for every other call; then the interrupt
+        is raised again. The results go to calls_node, the node that holds the calls, even if
+        a tool (e.g. branch_self) moved the bot's cursor.
+
+        Returns:
+            List[Dict[str, Any]]: the results, as exec_requests() returns them.
+        """
+        try:
+            results = self.exec_requests()
+            calls_node._add_tool_results(results)
+            return results
+        except KeyboardInterrupt:
+            self.store_interrupted_results(calls_node)
+            raise
+
+    def store_interrupted_results(self, calls_node: "ConversationNode") -> None:
+        """After Ctrl+C, make sure every tool call on calls_node has a result.
+
+        Finished tools keep their results; every other call gets a cancellation. Storing is
+        idempotent (results are de-duplicated on the node), so it is safe to call when some
+        or all results are already there. A second Ctrl+C during the storing itself is held
+        back until the results are stored, then raised.
+        """
+        pending_interrupt: Optional[KeyboardInterrupt] = None
+        for _ in range(3):
+            try:
+                recorded = getattr(self, "_recorded", None) or {}
+                if self.results and not recorded:
+                    # A handler whose exec_requests keeps no per-index record: trust its results
+                    results = self.results
+                else:
+                    # Covers every moment of exec_requests: nothing ran (all cancelled), some ran,
+                    # or all ran but self.results was not assigned yet
+                    results = self._merge_cancellations(self.requests, recorded)
+                self.results = results
+                if results and calls_node is not None and calls_node.tool_calls:
+                    calls_node._add_tool_results(results)
+                break
+            except KeyboardInterrupt as again:
+                pending_interrupt = again
+        if pending_interrupt is not None:
+            raise pending_interrupt
+
     def exec_requests(self) -> List[Dict[str, Any]]:
         """Execute pending tool requests and generate results.
 
@@ -935,12 +1064,16 @@ class ToolHandler(ABC):
         """
         results = []
         requests = self.requests
+        # Results by request index, kept on the handler while the tools run. If Ctrl+C arrives
+        # after the loop but before self.results is set, exec_requests_for() can still rebuild
+        # the full result list from it.
+        recorded: Dict[int, Dict[str, Any]] = {}
+        self._recorded = recorded
 
-        # Check if tracing is available and enabled
-        if TRACING_AVAILABLE and tracer:
+        # Tool spans follow the owning bot's tracing setting (enable_tracing=False: no spans)
+        if self._tool_tracing_enabled():
             with tracer.start_as_current_span("tools.execute_all") as span:
                 span.set_attribute("tool.count", len(requests))
-                recorded: Dict[int, Dict[str, Any]] = {}
                 try:
                     for index, request_schema in enumerate(requests):
                         tool_name, input_kwargs = self.tool_name_and_input(request_schema)
@@ -986,7 +1119,9 @@ class ToolHandler(ABC):
                                 tool_duration = time.time() - tool_start_time
                                 if METRICS_AVAILABLE and metrics:
                                     try:
-                                        metrics.record_tool_execution(tool_duration, tool_name, success=True)
+                                        metrics.record_tool_execution(
+                                            tool_duration, tool_name, success=True, bot_id=self._metrics_bot_id()
+                                        )
                                     except Exception:
                                         pass
 
@@ -1011,8 +1146,12 @@ class ToolHandler(ABC):
                                 tool_duration = time.time() - tool_start_time
                                 if METRICS_AVAILABLE and metrics:
                                     try:
-                                        metrics.record_tool_execution(tool_duration, tool_name, success=False)
-                                        metrics.record_tool_failure(tool_name, "ToolNotFoundError")
+                                        metrics.record_tool_execution(
+                                            tool_duration, tool_name, success=False, bot_id=self._metrics_bot_id()
+                                        )
+                                        metrics.record_tool_failure(
+                                            tool_name, "ToolNotFoundError", bot_id=self._metrics_bot_id()
+                                        )
                                     except Exception:
                                         pass
 
@@ -1035,8 +1174,10 @@ class ToolHandler(ABC):
                                 tool_duration = time.time() - tool_start_time
                                 if METRICS_AVAILABLE and metrics:
                                     try:
-                                        metrics.record_tool_execution(tool_duration, tool_name, success=False)
-                                        metrics.record_tool_failure(tool_name, "TypeError")
+                                        metrics.record_tool_execution(
+                                            tool_duration, tool_name, success=False, bot_id=self._metrics_bot_id()
+                                        )
+                                        metrics.record_tool_failure(tool_name, "TypeError", bot_id=self._metrics_bot_id())
                                     except Exception:
                                         pass
 
@@ -1059,8 +1200,10 @@ class ToolHandler(ABC):
                                 tool_duration = time.time() - tool_start_time
                                 if METRICS_AVAILABLE and metrics:
                                     try:
-                                        metrics.record_tool_execution(tool_duration, tool_name, success=False)
-                                        metrics.record_tool_failure(tool_name, type(e).__name__)
+                                        metrics.record_tool_execution(
+                                            tool_duration, tool_name, success=False, bot_id=self._metrics_bot_id()
+                                        )
+                                        metrics.record_tool_failure(tool_name, type(e).__name__, bot_id=self._metrics_bot_id())
                                     except Exception:
                                         pass
 
@@ -1089,7 +1232,6 @@ class ToolHandler(ABC):
                 return results
         else:
             # Non-tracing path
-            recorded: Dict[int, Dict[str, Any]] = {}
             try:
                 for index, request_schema in enumerate(requests):
                     tool_name, input_kwargs = self.tool_name_and_input(request_schema)
@@ -1132,7 +1274,9 @@ class ToolHandler(ABC):
                         tool_duration = time.time() - tool_start_time
                         if METRICS_AVAILABLE and metrics:
                             try:
-                                metrics.record_tool_execution(tool_duration, tool_name, success=True)
+                                metrics.record_tool_execution(
+                                    tool_duration, tool_name, success=True, bot_id=self._metrics_bot_id()
+                                )
                             except Exception:
                                 pass
 
@@ -1154,8 +1298,10 @@ class ToolHandler(ABC):
                         tool_duration = time.time() - tool_start_time
                         if METRICS_AVAILABLE and metrics:
                             try:
-                                metrics.record_tool_execution(tool_duration, tool_name, success=False)
-                                metrics.record_tool_failure(tool_name, "ToolNotFoundError")
+                                metrics.record_tool_execution(
+                                    tool_duration, tool_name, success=False, bot_id=self._metrics_bot_id()
+                                )
+                                metrics.record_tool_failure(tool_name, "ToolNotFoundError", bot_id=self._metrics_bot_id())
                             except Exception:
                                 pass
 
@@ -1175,8 +1321,10 @@ class ToolHandler(ABC):
                         tool_duration = time.time() - tool_start_time
                         if METRICS_AVAILABLE and metrics:
                             try:
-                                metrics.record_tool_execution(tool_duration, tool_name, success=False)
-                                metrics.record_tool_failure(tool_name, "TypeError")
+                                metrics.record_tool_execution(
+                                    tool_duration, tool_name, success=False, bot_id=self._metrics_bot_id()
+                                )
+                                metrics.record_tool_failure(tool_name, "TypeError", bot_id=self._metrics_bot_id())
                             except Exception:
                                 pass
 
@@ -1196,8 +1344,10 @@ class ToolHandler(ABC):
                         tool_duration = time.time() - tool_start_time
                         if METRICS_AVAILABLE and metrics:
                             try:
-                                metrics.record_tool_execution(tool_duration, tool_name, success=False)
-                                metrics.record_tool_failure(tool_name, type(e).__name__)
+                                metrics.record_tool_execution(
+                                    tool_duration, tool_name, success=False, bot_id=self._metrics_bot_id()
+                                )
+                                metrics.record_tool_failure(tool_name, type(e).__name__, bot_id=self._metrics_bot_id())
                             except Exception:
                                 pass
 
@@ -1761,7 +1911,10 @@ class ToolHandler(ABC):
             module = ModuleType(module_name)
             module.__file__ = abs_file_path
             tree = ast.parse(source)
-            function_nodes = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+            # Top-level definitions only. A nested def is not a module attribute; if it shares
+            # its name with something the file imports, looking that name up in the module
+            # would find (and tag) the imported function.
+            function_nodes = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
             sys.path.insert(0, os.path.dirname(abs_file_path))
             try:
                 exec(source, module.__dict__)
@@ -1778,7 +1931,7 @@ class ToolHandler(ABC):
             for node in function_nodes:
                 if not node.name.startswith("_"):
                     func = module.__dict__.get(node.name)
-                    if func:
+                    if func and _defined_in(func, module.__dict__, node.name, source):
                         func.__module_context__ = module_context
                         self.add_tool(func)
         except Exception as e:
@@ -2193,9 +2346,11 @@ class ToolHandler(ABC):
         """Serialize globals including modules and other necessary objects.
 
         Parameters:
-            json_safe (bool): Drop list/dict globals that JSON can't write. True for
-                disk saves; False for in-memory copies (deepcopy), which never go
-                through JSON and must keep those values for the copied tools.
+            json_safe (bool): True for disk saves: every value JSON can't write is stored
+                with dill; if dill can't store it either, it is left out, or ValueError is
+                raised when a function of the module reads it. False for in-memory copies
+                (deepcopy), which never go through JSON: list/dict globals are kept as they
+                are and other non-JSON values are skipped.
         """
         import base64
         import hashlib
@@ -2204,6 +2359,33 @@ class ToolHandler(ABC):
 
         serialized = {}
         referenced = None  # names local functions read; computed only if needed
+
+        def pickle_or_refuse(k: str, v: Any) -> None:
+            """Store a value JSON can't write with dill. This is the one rule for every such value.
+
+            If dill can't store it either: raise if a function of this module reads the
+            global (the loaded tool would fail or silently use a different value),
+            otherwise leave it out.
+            """
+            nonlocal referenced
+            try:
+                pickled_value = dill.dumps(v)
+            except Exception as e:
+                if referenced is None:
+                    referenced = _globals_read_by_local_functions(namespace_dict)
+                if k in referenced:
+                    raise ValueError(
+                        f"Can't save global '{k}': a tool reads it, and neither JSON nor dill "
+                        f"can store its value ({type(e).__name__}: {e}). Make it JSON- or "
+                        "pickle-friendly, or build it inside the tool."
+                    ) from e
+                return
+            serialized[k] = {
+                "__pickled_value__": True,
+                "pickled": base64.b64encode(pickled_value).decode("ascii"),
+                "hash": hashlib.sha256(pickled_value).hexdigest(),
+            }
+
         for k, v in namespace_dict.items():
             if k.startswith("__"):
                 continue
@@ -2218,23 +2400,7 @@ class ToolHandler(ABC):
                     try:
                         json.dumps(v)
                     except (TypeError, ValueError):
-                        try:
-                            pickled_value = dill.dumps(v)
-                        except Exception as e:
-                            if referenced is None:
-                                referenced = _globals_read_by_local_functions(namespace_dict)
-                            if k in referenced:
-                                raise ValueError(
-                                    f"Can't save global '{k}': a tool reads it, and neither JSON nor dill "
-                                    f"can store its value ({type(e).__name__}: {e}). Make it JSON- or "
-                                    "pickle-friendly, or build it inside the tool."
-                                ) from e
-                            continue
-                        serialized[k] = {
-                            "__pickled_value__": True,
-                            "pickled": base64.b64encode(pickled_value).decode("ascii"),
-                            "hash": hashlib.sha256(pickled_value).hexdigest(),
-                        }
+                        pickle_or_refuse(k, v)
                         continue
                 serialized[k] = v
             elif isinstance(v, types.ModuleType):
@@ -2310,8 +2476,13 @@ class ToolHandler(ABC):
                     except Exception as e:
                         print(f"Warning: Could not dill serialize imported callable {k}: {e}")
                         pass  # Skip if we can't pickle
-                else:
-                    pass  # Skip other non-callable objects
+                elif json_safe:
+                    # A non-callable object that has __module__ and __name__
+                    pickle_or_refuse(k, v)
+            elif json_safe:
+                # Every other value: None, tuples, sets, bytes, class instances, ...
+                # (In-memory copies skip these, as before.)
+                pickle_or_refuse(k, v)
         return serialized
 
     def _serialize_dynamic_function(self, func: Callable) -> Dict[str, Any]:
@@ -2807,7 +2978,7 @@ class ToolHandler(ABC):
                     # Silently skip - source code execution will handle this
                     pass
             elif isinstance(v, dict) and v.get("__pickled_value__"):
-                # A list/dict global that JSON couldn't write (see _serialize_globals).
+                # A global that JSON couldn't write, stored with dill (see _serialize_globals).
                 try:
                     pickled_value = base64.b64decode(v["pickled"].encode("ascii"))
                     if "hash" in v and hashlib.sha256(pickled_value).hexdigest() != v["hash"]:
@@ -2868,6 +3039,7 @@ class ToolHandler(ABC):
         """
         self.results = []
         self.requests = []
+        self._recorded = {}
 
     def add_request(self, request: Dict[str, Any]) -> None:
         """Add a new tool request to the pending requests.
@@ -3164,7 +3336,8 @@ class Bot(ABC):
             tool_handler (Optional[ToolHandler]): Manager for bot's tools
             mailbox (Optional[Mailbox]): Handler for LLM communication
             autosave (bool): Whether to automatically save state after responses. Saves to cwd.
-            enable_tracing (Optional[bool]): Enable OpenTelemetry tracing. None uses default (True).
+            enable_tracing (Optional[bool]): Enable OpenTelemetry tracing. None uses the default:
+                True, or False if the environment has BOTS_ENABLE_TRACING=false.
             callbacks (Optional[BotCallbacks]): Callback system for progress/monitoring. None disables callbacks.
         """
         self.api_key = api_key
@@ -3182,12 +3355,16 @@ class Bot(ABC):
         self.autosave = autosave
         self.filename = None  # Track source filename for intelligent save behavior
         self.callbacks = callbacks  # Optional callback system for progress/monitoring
+        # Per-bot metrics are opt-in: set bot_id to a string and this bot's tokens, cost and
+        # timings are also recorded under that id (see bots.observability.metrics.get_bot_cost).
+        # Copies made from this bot keep the same id unless you change it.
+        self.bot_id: Optional[str] = None
 
         # Determine if tracing should be enabled
-        # Determine if tracing should be enabled
         if enable_tracing is None:
-            # Default to True if tracing is available and not globally disabled
-            self._tracing_enabled = TRACING_AVAILABLE and is_tracing_enabled()
+            # Not specified: on, unless tracing is unavailable, the SDK is disabled
+            # (OTEL_SDK_DISABLED=true), or BOTS_ENABLE_TRACING=false.
+            self._tracing_enabled = TRACING_AVAILABLE and is_tracing_enabled() and get_default_tracing_preference()
         else:
             # User explicitly specified, respect their choice (but still check if SDK is disabled)
             self._tracing_enabled = TRACING_AVAILABLE and enable_tracing and is_tracing_enabled()
@@ -3229,15 +3406,70 @@ class Bot(ABC):
             response = bot.respond("Please read config.json")
             ```
         """
-        if self._tracing_enabled and tracer:
-            with tracer.start_as_current_span("bot.respond") as span:
-                span.set_attribute("bot.name", self.name)
-                span.set_attribute("bot.model", self.model_engine.value)
-                span.set_attribute("prompt.length", len(prompt))
-                span.set_attribute("prompt.role", role)
-                return self._respond_impl(prompt, role)
-        else:
-            return self._respond_impl(prompt, role)
+        start_time = time.time()
+        success = False
+        try:
+            if self._tracing_enabled and tracer:
+                with tracer.start_as_current_span("bot.respond") as span:
+                    span.set_attribute("bot.name", self.name)
+                    span.set_attribute("bot.model", self.model_engine.value)
+                    span.set_attribute("prompt.length", len(prompt))
+                    span.set_attribute("prompt.role", role)
+                    reply = self._respond_impl(prompt, role)
+            else:
+                reply = self._respond_impl(prompt, role)
+            success = True
+            return reply
+        finally:
+            self._record_response_time(time.time() - start_time, success)
+
+    def _record_response_time(self, duration: float, success: bool) -> None:
+        """Record the bot.response_time metric for one respond() call."""
+        if not (METRICS_AVAILABLE and metrics):
+            return
+        try:
+            provider, model = _provider_and_model(self)
+            metrics.record_response_time(duration, provider, model, success=success, bot_id=_metrics_bot_id(self))
+        except Exception as e:
+            logger.warning(f"Failed to record response time: {e}")
+
+    def _call_api(self) -> Any:
+        """Send the conversation through the mailbox, reporting the call to callbacks.
+
+        on_api_call_start fires before the request and on_api_call_error if it raises.
+        on_api_call_complete fires later, in _cvsn_respond, once the reply is on the
+        conversation tree.
+        """
+        provider, model = _provider_and_model(self)
+        metadata = {"bot_name": self.name, "provider": provider, "model": model}
+        notify_callbacks(self, "on_api_call_start", metadata=dict(metadata))
+        try:
+            if METRICS_AVAILABLE and metrics:
+                # What this call records goes into a dict of its own (per thread), so another
+                # bot recording at the same moment cannot change this bot's numbers.
+                with metrics.capture_call_metrics() as captured:
+                    try:
+                        return self.mailbox.send_message(self)
+                    finally:
+                        self._last_metrics = dict(captured)
+            return self.mailbox.send_message(self)
+        except Exception as e:
+            notify_callbacks(self, "on_api_call_error", e, metadata=dict(metadata))
+            raise
+
+    @property
+    def last_metrics(self) -> Dict[str, Any]:
+        """Tokens, cost and duration of this bot's most recent API call.
+
+        Keys: input_tokens, output_tokens, cached_tokens, cost, duration. The values belong
+        to this bot only and reading does not clear them, unlike the process-wide slot behind
+        bots.observability.metrics.get_and_clear_last_metrics(). All zero before the first
+        call. The same dict is passed to on_api_call_complete as metadata["metrics"].
+        """
+        last = getattr(self, "_last_metrics", None)
+        if last is None:
+            return {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cost": 0.0, "duration": 0.0}
+        return dict(last)
 
     def _respond_impl(self, prompt: str, role: str = "user") -> str:
         """Internal implementation of respond without tracing."""
@@ -3404,32 +3636,13 @@ class Bot(ABC):
             with tracer.start_as_current_span("bot._cvsn_respond") as span:
                 try:
                     self.tool_handler.clear()
-                    response = self.mailbox.send_message(self)
+                    response = self._call_api()
                     _ = self.tool_handler.extract_requests(response)
                     span.set_attribute("tool.request_count", len(self.tool_handler.requests))
-                    text, role, data = self.mailbox.process_response(response, self)
-                    self.conversation = self.conversation._add_reply(content=text, role=role, **data)
-                    self.conversation._add_tool_calls(self.tool_handler.requests)
-                    calls_node = self.conversation
-                    try:
-                        # Invoke callback to display bot response before tools execute
-                        if self.callbacks:
-                            try:
-                                self.callbacks.on_api_call_complete(
-                                    metadata={"bot_response": text, "tool_count": len(self.tool_handler.requests)}
-                                )
-                            except Exception as e:
-                                logger.warning(f"Callback on_api_call_complete failed: {e}")
-
-                        _ = self.tool_handler.exec_requests()
-                    except KeyboardInterrupt:
-                        # From the moment the calls are on the node, Ctrl+C (in the callback, or during
-                        # the tools) must still leave a result for every call: the next request is
-                        # rejected otherwise. Then let Ctrl+C reach the caller.
-                        self._store_interrupted_tool_results(calls_node)
-                        raise
+                    with bot_step(self, "process_response"):
+                        text, role, data = self.mailbox.process_response(response, self)
+                    self._reply_and_run_tools(text, role, data)
                     span.set_attribute("tool.result_count", len(self.tool_handler.results))
-                    self.conversation._add_tool_results(self.tool_handler.results)
                     return (text, self.conversation)
                 except Exception as e:
                     span.record_exception(e)
@@ -3437,33 +3650,50 @@ class Bot(ABC):
         else:
             try:
                 self.tool_handler.clear()
-                response = self.mailbox.send_message(self)
+                response = self._call_api()
                 _ = self.tool_handler.extract_requests(response)
-                text, role, data = self.mailbox.process_response(response, self)
-                self.conversation = self.conversation._add_reply(content=text, role=role, **data)
-                self.conversation._add_tool_calls(self.tool_handler.requests)
-                calls_node = self.conversation
-                try:
-                    # Invoke callback to display bot response before tools execute
-                    if self.callbacks:
-                        try:
-                            self.callbacks.on_api_call_complete(
-                                metadata={"bot_response": text, "tool_count": len(self.tool_handler.requests)}
-                            )
-                        except Exception as e:
-                            logger.warning(f"Callback on_api_call_complete failed: {e}")
-
-                    _ = self.tool_handler.exec_requests()
-                except KeyboardInterrupt:
-                    # From the moment the calls are on the node, Ctrl+C (in the callback, or during
-                    # the tools) must still leave a result for every call: the next request is
-                    # rejected otherwise. Then let Ctrl+C reach the caller.
-                    self._store_interrupted_tool_results(calls_node)
-                    raise
-                self.conversation._add_tool_results(self.tool_handler.results)
+                with bot_step(self, "process_response"):
+                    text, role, data = self.mailbox.process_response(response, self)
+                self._reply_and_run_tools(text, role, data)
                 return (text, self.conversation)
             except Exception as e:
                 raise e
+
+    def _reply_and_run_tools(self, text: str, role: str, data: Dict[str, Any]) -> None:
+        """Add the reply node with its tool calls, run the tools, and store their results.
+
+        From the moment the calls are on the node, Ctrl+C at any point (in the callback,
+        during the tools, or between the tools finishing and their results being stored)
+        still leaves a result for every call: the next request is rejected otherwise. Then
+        Ctrl+C reaches the caller.
+        """
+        self.conversation = self.conversation._add_reply(content=text, role=role, **data)
+        calls_node = self.conversation
+        handler = self.tool_handler
+        try:
+            calls_node._add_tool_calls(handler.requests)
+
+            # Invoke callback to display bot response before tools execute
+            if self.callbacks:
+                try:
+                    metadata = {"bot_response": text, "tool_count": len(handler.requests)}
+                    metadata["metrics"] = self.last_metrics
+                    self.callbacks.on_api_call_complete(metadata=metadata)
+                except Exception as e:
+                    logger.warning(f"Callback on_api_call_complete failed: {e}")
+
+            if handler.requests:
+                with bot_step(self, "execute_tools", tool_count=len(handler.requests)):
+                    handler.exec_requests()
+            else:
+                handler.exec_requests()
+            # Inside the guard: Ctrl+C between the tools finishing and this line completing is
+            # handled below. Results go to the cursor, which a tool may have moved on purpose
+            # (remove_context can remove the calling node itself).
+            self.conversation._add_tool_results(handler.results)
+        except KeyboardInterrupt:
+            self._store_interrupted_tool_results(calls_node)
+            raise
 
     def _store_interrupted_tool_results(self, calls_node: ConversationNode) -> None:
         """Answer every tool call on calls_node after Ctrl+C.
@@ -3473,11 +3703,7 @@ class Bot(ABC):
         is cancelled without running. The results go to the node that holds the calls, even
         if a tool moved the cursor (e.g. branch_self) before the interrupt.
         """
-        handler = self.tool_handler
-        results = handler.results or handler._cancellation_results(handler.requests)
-        handler.results = results
-        if results:
-            calls_node._add_tool_results(results)
+        self.tool_handler.store_interrupted_results(calls_node)
 
     def set_system_message(self, message: str) -> None:
         """Set the system-level instructions for the bot.

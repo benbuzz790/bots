@@ -4,11 +4,60 @@
 
 `bots.observability.metrics` can keep separate token and cost totals for each bot, so that concurrent bots do not mix their numbers.
 
-**This is opt-in.** The totals are kept per `bot_id`, and a recording counts toward a bot only when `bot_id` is passed to the `record_*` function. The built-in bot classes (`AnthropicBot`, `ChatGPT_Bot`, `GeminiBot`) record their API calls **without** a `bot_id`. Their usage appears in the global totals (`get_total_tokens`, `get_total_cost`) only. To get per-bot numbers, your own code must call the `record_*` functions with a `bot_id`, as the examples below show.
+**This is opt-in.** A bot has a `bot_id` attribute, which is `None` by default. Set it, and the built-in bot classes (`AnthropicBot`, `ChatGPT_Bot`, `GeminiBot`) pass it with every metric they record: tokens, cost, API calls, errors, response time, message building and tool runs.
+
+```python
+from bots import AnthropicBot
+from bots.observability import metrics
+
+bot = AnthropicBot()
+bot.bot_id = "reviewer"
+
+bot.respond("Review this function.")
+
+metrics.get_bot_cost("reviewer")     # cost of this bot only
+metrics.get_bot_tokens("reviewer")   # {'input': ..., 'output': ..., 'cached': ..., 'total': ...}
+```
+
+A bot without a `bot_id` appears in the global totals (`get_total_tokens`, `get_total_cost`) only. A bot with one appears in both.
+
+The `bot_id` is saved with the bot. Copies (`bot * n`, `copy.deepcopy`, and the branch copies of the parallel functional prompts) keep the same `bot_id`, so their usage adds up under one id. Give a copy its own id if you want to see it separately:
+
+```python
+workers = bot * 3
+for i, worker in enumerate(workers):
+    worker.bot_id = f"reviewer-{i}"
+```
+
+You can also call the `record_*` functions with a `bot_id` yourself, as the examples below show.
+
+### Record each call once
+
+Every recording without `per_bot_only` goes into the global totals. The built-in bots record each API call themselves, so if your code records the same usage again, the global totals count it twice. There are two correct ways to get per-bot numbers:
+
+- Set `bot.bot_id`. The bot then records each call once, under the global totals and under its id.
+- If the call is already recorded and you only want to attribute it to a bot afterwards, pass `per_bot_only=True`. The usage is added to that bot's totals only:
+
+```python
+metrics.record_tokens(1000, 50, "openai", "gpt-4.1", bot_id="worker-1", per_bot_only=True)
+metrics.record_cost(0.0024, "openai", "gpt-4.1", bot_id="worker-1", per_bot_only=True)
+```
+
+### The last call of one bot
+
+`bot.last_metrics` holds the tokens, cost and duration of that bot's most recent API call. It belongs to the bot, reading does not clear it, and it is correct when bots run in parallel threads. It needs no `bot_id`. Callbacks get the same dict as `metadata["metrics"]` in `on_api_call_complete`.
+
+To collect what a block of code records in the current thread, use `metrics.capture_call_metrics()`:
+
+```python
+with metrics.capture_call_metrics() as usage:
+    bot.respond("Review this function.")
+usage["cost"]   # cost of the calls made inside the block, in this thread
+```
 
 ## Problem Statement
 
-When several bots run concurrently, the global metrics cannot tell them apart. `get_and_clear_last_metrics()` returns the most recent recording in the process, whichever bot made it, and then clears it for every bot.
+When several bots run concurrently, the global metrics cannot tell them apart. `get_and_clear_last_metrics()` without a `bot_id` returns the most recent recording in the process, whichever bot made it, and then clears it for every bot. Use `bot.last_metrics`, or a `bot_id`, when more than one bot runs.
 
 **Before (Global Only):**
 ```python
@@ -349,6 +398,7 @@ All per-bot metrics functions are thread-safe:
 
 - One lock (`_metrics_lock`) guards all reads and writes
 - `get_and_clear_last_metrics()` reads and clears in one step
+- `bot.last_metrics` and `capture_call_metrics()` are filled per thread (a `ContextVar`), so a call in one thread never changes the numbers of a call in another
 
 ## Implementation Details
 
@@ -384,7 +434,7 @@ _bot_metrics: Dict[str, Dict] = {
 
 - Metrics accumulate in memory during process lifetime
 - Use `clear_bot_metrics(bot_id)` to free memory for completed bots
-- Global `reset_metrics()` clears all metrics (test use only)
+- Global `reset_metrics()` clears all metrics (test use only). To change the metric reader in a running application, use `configure_metrics()`, which keeps the totals
 
 ## Best Practices
 
@@ -487,9 +537,9 @@ global_cost = metrics.get_total_cost(0.0)   # All costs (including bot_1)
 
 ### Issue: Bot metrics showing zero
 
-**Cause**: No `bot_id` was passed when the metrics were recorded. This is always the case for the calls that the built-in bot classes record themselves.
+**Cause**: No `bot_id` was passed when the metrics were recorded. A built-in bot passes one only if its `bot_id` attribute is set.
 
-**Solution**: Record with the `bot_id` parameter in your own code:
+**Solution**: Set `bot.bot_id = "my_bot"` before the bot responds, or record with the `bot_id` parameter in your own code:
 ```python
 metrics.record_cost(0.015, "anthropic", "claude-sonnet-4-6", bot_id="my_bot")
 ```

@@ -57,7 +57,8 @@ Respond with just the name, no explanation."""
         return fallback_name
 
 
-pytestmark = pytest.mark.integration
+# Calls the Anthropic API, so it carries the api marker as well.
+pytestmark = [pytest.mark.integration, pytest.mark.api]
 
 
 def test_fixed_naming():

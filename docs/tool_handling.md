@@ -52,7 +52,7 @@ The check is `_defined_in(obj, namespace, name, source)`:
 - If the module source has a top-level `def` or `class` with that name, and the namespace still holds that object under that name, the object is local. This also covers a local function wrapped by an imported decorator that does not set `__wrapped__`.
 - Otherwise the object is local only if its `__globals__` is the module namespace (after `inspect.unwrap`), or, for objects without `__globals__`, if its `__module__` is the module's name.
 
-`_add_tools_from_module` (source-only modules) and `from_dict` (loading) use this check. `_add_tools_from_file` takes its names from the `def` statements in the file, so imported functions are not candidates there either.
+`_add_tools_from_module` (source-only modules) and `from_dict` (loading) use this check. `_add_tools_from_file` takes its names from the top-level `def` statements in the file and applies the same check, so imported functions are not candidates there either. A nested `def` is ignored, also when it has the same name as an imported function.
 
 ## Adding Tools
 
@@ -70,7 +70,7 @@ The check is `_defined_in(obj, namespace, name, source)`:
 
 ### A file: `_add_tools_from_file(path)`
 
-The handler reads the file, executes it in a new module (with the file's directory on `sys.path` during execution), and adds each function that has a `def` in the file and a name that does not start with an underscore. Failures raise `ModuleLoadError`.
+The handler reads the file, executes it in a new module (with the file's directory on `sys.path` during execution), and adds each function that has a top-level `def` in the file and a name that does not start with an underscore. Failures raise `ModuleLoadError`.
 
 ### A module: `_add_tools_from_module(module)`
 
@@ -97,6 +97,9 @@ Providers reject a conversation where a tool call has no result. So an interrupt
 - `exec_requests` stores each result by the index of its call as soon as the tool returns. On `KeyboardInterrupt` it keeps the stored results, adds a "Cancelled by user (Ctrl+C)" error result for every other call, puts the list in `self.results`, and raises the interrupt again.
 - Cancellation results are built from the call's identity only. The arguments are not parsed, so a call with malformed arguments still gets a result.
 - `Bot._cvsn_respond` attaches those results to the conversation node that holds the calls, then lets the interrupt continue to the caller. This also covers an interrupt before any tool starts (for example, in a callback): every call is then cancelled without running.
+- An interrupt can also arrive after the last tool returned but before the results are on the conversation. The handler keeps the per-index results in `_recorded` while it runs, and `ToolHandler.store_interrupted_results(node)` rebuilds the full list from it: finished tools keep their real results, and nothing is run twice. Storing is idempotent. All three providers store results inside the same guard, and `ToolHandler.exec_requests_for(node)` does both steps (run, then store on `node`) for code that wants them together.
+
+Tool spans (`tools.execute_all` and one span per tool) follow the owning bot: a bot created with `enable_tracing=False` creates none.
 
 The conversation is valid after an interrupt, and the next `respond()` works.
 
@@ -127,14 +130,14 @@ The conversation is valid after an interrupt, and the next `respond()` works.
 | Module | Its name; it is imported again on load |
 | Callable with a name that starts with `_` (helper) | dill, with a hash. Helpers from dynamic modules are skipped: the source recreates them |
 | Other callable (imported function, decorator, class) | dill, with a hash |
-| Anything else | Not stored |
+| Anything else (`None`, `tuple`, `set`, `bytes`, class instances, ...) | dill, base64-encoded, with a SHA-256 hash (`__pickled_value__`) |
 
-If dill cannot store a `list` or `dict` either, the result depends on whether a tool uses it:
+One rule covers every value that goes to dill as a `__pickled_value__`. If dill cannot store it either (a lock, a generator or an open connection, for example), the result depends on whether a tool uses it:
 
 - If no function in the module reads the global, it is left out.
 - If a function in the module reads it, `save()` raises `ValueError` and names the global. The fix is to make the value JSON- or pickle-friendly, or to build it inside the tool.
 
-A failed dill of a callable prints a warning and the save continues.
+A failed dill of a callable prints a warning and the save continues: step 4 of the load recreates the functions that the source defines.
 
 ### Loading
 
@@ -158,7 +161,7 @@ A function with no retrievable source and no module context is saved by `_serial
 
 ### Copies
 
-Bots are copied in memory by `copy.deepcopy`, by `bot * n`, and by tools such as `branch_self`. A copy does not go through JSON, so `Bot.__deepcopy__` calls `to_dict(for_persistence=True, json_safe_globals=False)`: `list` and `dict` globals are kept as they are, including ones JSON cannot write, and the copied tools can still read them.
+Bots are copied in memory by `copy.deepcopy`, by `bot * n`, and by tools such as `branch_self`. A copy does not go through JSON, so `Bot.__deepcopy__` calls `to_dict(for_persistence=True, json_safe_globals=False)`: `list` and `dict` globals are kept as they are, including ones JSON cannot write, and the copied tools can still read them. The other non-JSON values are not carried over by the copy, and a copy never raises the `ValueError` above.
 
 `to_dict(for_persistence=False)` leaves globals out completely. `Bot._serialize_for_deepcopy` uses it; that is the state `pickle` gets through `Bot.__getstate__`.
 
@@ -200,3 +203,4 @@ class ModuleLoadError(ToolHandlerError): ...    # A file or module could not be 
 | Step-by-step serialization trace | `tests/integration/test_save_load_debug.py` |
 | Context tags on imported functions | `tests/unit/test_review_tool_context.py` |
 | Ctrl+C results, decorated local tools, non-JSON globals | `tests/unit/test_review_round2_base.py` |
+| The save rule for non-JSON globals of every type | `tests/unit/test_followup_save_globals.py` |

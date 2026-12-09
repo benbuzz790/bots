@@ -56,13 +56,8 @@ The bots framework exposes 11 OpenTelemetry metrics:
 
 - `bot.api_call_duration` - Time spent in API calls
 - `bot.tool_execution_duration` - Time executing tools
-- `bot.response_time` - Total time for bot.respond() (see note)
-- `bot.message_building_duration` - Time building messages (see note)
-
-> **Note:** the built-in bots do not record `bot.response_time` or
-> `bot.message_building_duration`. These two metrics have data only if your own code calls
-> `metrics.record_response_time()` or `metrics.record_message_building()`. For latency, use
-> `bot.api_call_duration`. The Performance Dashboard below does so.
+- `bot.response_time` - Total time for one `bot.respond()` call, tools included; attribute `success` is `"true"` or `"false"`
+- `bot.message_building_duration` - Time spent turning the conversation into provider messages, once per API call
 
 **Usage Metrics (Counters):**
 
@@ -90,9 +85,9 @@ Each metric carries the attributes that apply to it:
 - `token_type` - `input`, `output` or `cached` (`bot.tokens_used` only). For Anthropic, `input` is the uncached part of the prompt and `cached` is cache reads plus cache writes.
 - `status` - `success` or `error` (API call metrics)
 - `error_type` - Exception class name (error and tool-failure metrics)
-- `operation` - Operation that failed (`bot.errors_total`)
+- `operation` - Operation that failed (`bot.errors_total`); the built-in bots record `"api_call"`
 - `success` - `"true"` or `"false"` (tool metrics)
-- `bot_id` - Present only when your code passes `bot_id` to the `record_*` functions; the built-in bots do not
+- `bot_id` - Present only for a bot whose `bot_id` attribute is set (`bot.bot_id = "worker-1"`); see [Per-Bot Tracking](../observability_per_bot_tracking.md)
 
 Prometheus replaces the dots in metric names with underscores: `bot.api_calls_total` becomes `bot_api_calls_total`.
 
@@ -399,7 +394,7 @@ This section provides ready-to-use PromQL queries for all metrics in the bots fr
 
 #### 1. Response Time (bot.response_time)
 
-> The built-in bots do not record this metric (see [Available Metrics](#available-metrics)). These queries return data only if your code calls `metrics.record_response_time()`. Otherwise use the API call duration queries in the next section.
+> Recorded once per `bot.respond()` call. It covers the API call and the tools that the reply runs, so it is longer than the API call duration in the next section.
 
 **Average response time by provider:**
 
@@ -518,7 +513,7 @@ rate(bot_tool_execution_duration_sum{success="false"}[5m]) / rate(bot_tool_execu
 
 #### 4. Message Building Duration (bot.message_building_duration)
 
-> The built-in bots do not record this metric. These queries return data only if your code calls `metrics.record_message_building()`.
+> Recorded once per API call by all three built-in bots.
 
 **Average message building time:**
 

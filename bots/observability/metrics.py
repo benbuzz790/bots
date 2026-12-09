@@ -52,11 +52,19 @@ Example:
     ```
 """
 
+import contextvars
+import logging
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from contextlib import contextmanager
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from bots.observability.config import load_config_from_env
+
+logger = logging.getLogger(__name__)
+
+# Exporter names setup_metrics() can build. Anything else warns and exports nothing.
+SUPPORTED_METRICS_EXPORTERS = ("console", "otlp", "none")
 
 # Try to import OpenTelemetry with graceful degradation
 try:
@@ -88,9 +96,58 @@ _initialized: bool = False
 _init_lock = threading.Lock()  # Lock for thread-safe initialization
 _custom_exporter: Optional[object] = None  # Store reference to custom exporter
 
-# Track last recorded metrics for CLI display (backward compatibility - global)
+# Track last recorded metrics for CLI display (backward compatibility - global).
+# One slot for the whole process: with several bots running at once, each overwrites the
+# others' numbers. Use Bot.last_metrics, capture_call_metrics() or a bot_id for per-bot values.
 _last_recorded_metrics = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cost": 0.0, "duration": 0.0}
 _metrics_lock = threading.Lock()  # Lock for thread-safe metrics updates
+
+# The capture started by capture_call_metrics() in the current thread/context, if any.
+# A ContextVar, so concurrent bots (one per thread) never write into each other's capture.
+_call_capture: "contextvars.ContextVar[Optional[Dict[str, float]]]" = contextvars.ContextVar(
+    "bots_metrics_call_capture", default=None
+)
+
+
+def _empty_metrics() -> Dict[str, float]:
+    return {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cost": 0.0, "duration": 0.0}
+
+
+@contextmanager
+def capture_call_metrics() -> Iterator[Dict[str, float]]:
+    """Collect what is recorded inside the ``with`` block, in this thread only.
+
+    Yields a dict with the keys input_tokens, output_tokens, cached_tokens, cost and
+    duration. record_tokens(), record_cost() and record_api_call() add to it (duration is
+    the last call's). Unlike get_and_clear_last_metrics(), the dict belongs to the caller:
+    another bot recording at the same time in another thread does not change it.
+
+    Bot uses this around each API call and keeps the result in ``bot.last_metrics``.
+
+    Example:
+        >>> with capture_call_metrics() as usage:
+        ...     bot.respond("hello")
+        >>> usage["input_tokens"], usage["cost"]
+    """
+    captured = _empty_metrics()
+    token = _call_capture.set(captured)
+    try:
+        yield captured
+    finally:
+        _call_capture.reset(token)
+
+
+def _capture(**values: float) -> None:
+    """Add token/cost values to the active capture; duration replaces the previous one."""
+    captured = _call_capture.get()
+    if captured is None:
+        return
+    for key, value in values.items():
+        if key == "duration":
+            captured[key] = value
+        else:
+            captured[key] = captured.get(key, 0) + value
+
 
 # Metrics history for session tracking (global)
 # Each entry is a tuple: (timestamp, input_tokens, output_tokens, cached_tokens, cost)
@@ -139,8 +196,13 @@ def is_metrics_enabled() -> bool:
 def reset_metrics():
     """Reset metrics state for testing purposes.
 
-    This function should only be used in tests to reset the global metrics state
-    between test runs. It allows tests to set up fresh metric providers.
+    This function should only be used in tests to reset the module's metrics state
+    between test runs. It shuts down this module's own MeterProvider and clears the
+    token/cost history. The provider is private to this module (it is never installed as
+    the OpenTelemetry global provider), so other instrumentation keeps exporting.
+
+    To change the reader or exporter in a running application, use configure_metrics():
+    it keeps the history.
 
     Warning: This is not thread-safe and should only be used in test environments.
     """
@@ -182,6 +244,54 @@ def reset_metrics():
     }
     _metrics_history = []
     _bot_metrics = {}
+
+
+def configure_metrics(config=None, reader=None, verbose=False):
+    """Replace the metric reader/exporter while the application runs.
+
+    Shuts down this module's own MeterProvider, then builds a new one from ``config``
+    (default: the environment) or with ``reader``. The token and cost history, the per-bot
+    totals and the OpenTelemetry global meter provider are left alone, so session totals
+    continue and other instrumentation keeps exporting.
+
+    Args:
+        config: Optional ObservabilityConfig. If None, loads from environment.
+        reader: Optional MetricReader. If provided, overrides the exporter in config.
+        verbose: Passed to the simplified console exporter.
+
+    Example:
+        >>> from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+        >>> reader = InMemoryMetricReader()
+        >>> configure_metrics(reader=reader)
+    """
+    global _meter_provider, _initialized, _custom_exporter
+    global _response_time_histogram, _api_call_duration_histogram
+    global _tool_execution_duration_histogram, _message_building_duration_histogram
+    global _api_calls_counter, _tool_calls_counter, _tokens_used_counter
+    global _cost_histogram, _cost_counter, _errors_counter, _tool_failures_counter
+
+    with _init_lock:
+        old_provider = _meter_provider
+        _meter_provider = None
+        _initialized = False
+        _custom_exporter = None
+        _response_time_histogram = None
+        _api_call_duration_histogram = None
+        _tool_execution_duration_histogram = None
+        _message_building_duration_histogram = None
+        _api_calls_counter = None
+        _tool_calls_counter = None
+        _tokens_used_counter = None
+        _cost_histogram = None
+        _cost_counter = None
+        _errors_counter = None
+        _tool_failures_counter = None
+        if old_provider is not None:
+            try:
+                old_provider.shutdown()
+            except Exception:
+                pass
+        setup_metrics(config=config, reader=reader, verbose=verbose)
 
 
 def setup_metrics(config=None, reader=None, verbose=False):
@@ -251,14 +361,26 @@ def setup_metrics(config=None, reader=None, verbose=False):
             # No exporter - metrics are tracked internally but not exported periodically
             # CLI can still display metrics on-demand via get_and_clear_last_metrics()
             reader = None
+        else:
+            # e.g. "prometheus": there is no built-in exporter for it. Say so rather
+            # than silently exporting nothing.
+            logger.warning(
+                "Unsupported metrics exporter %r: no metrics will be exported. Supported values for "
+                "BOTS_OTEL_METRICS_EXPORTER are %s. For another backend, send OTLP to a collector "
+                "or pass a MetricReader to setup_metrics(reader=...).",
+                config.metrics_exporter_type,
+                ", ".join(SUPPORTED_METRICS_EXPORTERS),
+            )
+            reader = None
 
-    # Create meter provider
+    # Create meter provider. It stays private to this module: OpenTelemetry lets the global
+    # meter provider be set only once per process, so installing ours would stop reset_metrics()
+    # and configure_metrics() from replacing it without breaking other instrumentation that
+    # uses the global one. All instruments below come from this provider directly.
     if reader:
         _meter_provider = MeterProvider(resource=resource, metric_readers=[reader])
     else:
         _meter_provider = MeterProvider(resource=resource)
-
-    metrics.set_meter_provider(_meter_provider)
 
     # Initialize metric instruments
     meter = _meter_provider.get_meter(__name__)
@@ -610,6 +732,8 @@ def record_api_call(duration: float, provider: str, model: str, status: str = "s
         status: Call status ("success", "error", "timeout")
         bot_id: Optional bot identifier for per-bot tracking
     """
+    _capture(duration=duration)
+
     # Update last recorded metrics for CLI display (thread-safe)
     with _metrics_lock:
         _last_recorded_metrics["duration"] = duration
@@ -695,8 +819,13 @@ def record_tokens(
     model: str,
     cached_tokens: int = 0,
     bot_id: Optional[str] = None,
+    per_bot_only: bool = False,
 ):
     """Record token usage.
+
+    A call is recorded once. The built-in bots record every API call themselves (under
+    ``bot.bot_id`` when it is set), so do not record the same usage again. To attribute
+    usage that is already in the global totals to a bot, pass ``per_bot_only=True``.
 
     Args:
         input_tokens: Number of input tokens
@@ -705,7 +834,23 @@ def record_tokens(
         model: Model name
         cached_tokens: Number of cached tokens (optional, default 0)
         bot_id: Optional bot identifier for per-bot tracking
+        per_bot_only: If True (requires bot_id), add the usage to that bot's totals only.
+            The global totals, the global last-metrics slot and the OpenTelemetry counters
+            are not touched, so usage a built-in bot already recorded is not counted twice.
     """
+    if per_bot_only:
+        if not bot_id:
+            raise ValueError("per_bot_only=True needs a bot_id")
+        with _metrics_lock:
+            _ensure_bot_metrics(bot_id)
+            _bot_metrics[bot_id]["last_metrics"]["input_tokens"] = input_tokens
+            _bot_metrics[bot_id]["last_metrics"]["output_tokens"] = output_tokens
+            _bot_metrics[bot_id]["last_metrics"]["cached_tokens"] = cached_tokens
+            _bot_metrics[bot_id]["history"].append((time.time(), input_tokens, output_tokens, cached_tokens, 0.0))
+        return
+
+    _capture(input_tokens=input_tokens, output_tokens=output_tokens, cached_tokens=cached_tokens)
+
     # Update last recorded metrics for CLI display (thread-safe)
     with _metrics_lock:
         _last_recorded_metrics["input_tokens"] = input_tokens
@@ -750,15 +895,30 @@ def record_tokens(
         _tokens_used_counter.add(cached_tokens, attributes=attributes_cached)
 
 
-def record_cost(cost: float, provider: str, model: str, bot_id: Optional[str] = None):
+def record_cost(cost: float, provider: str, model: str, bot_id: Optional[str] = None, per_bot_only: bool = False):
     """Record cost metrics.
+
+    A cost is recorded once; see record_tokens() for when to pass ``per_bot_only``.
 
     Args:
         cost: Cost in USD
         provider: Provider name
         model: Model name
         bot_id: Optional bot identifier for per-bot tracking
+        per_bot_only: If True (requires bot_id), add the cost to that bot's totals only,
+            not to the global totals or the OpenTelemetry instruments.
     """
+    if per_bot_only:
+        if not bot_id:
+            raise ValueError("per_bot_only=True needs a bot_id")
+        with _metrics_lock:
+            _ensure_bot_metrics(bot_id)
+            _bot_metrics[bot_id]["last_metrics"]["cost"] = cost
+            _bot_metrics[bot_id]["history"].append((time.time(), 0, 0, 0, cost))
+        return
+
+    _capture(cost=cost)
+
     # Update last recorded metrics for CLI display (thread-safe)
     with _metrics_lock:
         _last_recorded_metrics["cost"] = cost
@@ -846,6 +1006,11 @@ def record_tool_failure(tool_name: str, error_type: str, bot_id: Optional[str] =
 
 def get_and_clear_last_metrics(bot_id: Optional[str] = None):
     """Get the last recorded metrics and clear them.
+
+    Without a bot_id this reads one slot shared by the whole process: when several bots
+    run at once, the values can belong to another bot, and reading clears them for every
+    reader. For values that belong to one bot, read ``bot.last_metrics``, pass the bot's
+    ``bot_id`` here, or wrap the work in capture_call_metrics().
 
     Args:
         bot_id: Optional bot identifier. If provided, returns and clears bot-specific metrics.

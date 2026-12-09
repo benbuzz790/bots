@@ -15,8 +15,8 @@ project = "bots"
 copyright = "2025, benbuzz790"
 author = "benbuzz790"
 
-version = "2.1"
-release = "2.1.0"
+version = "3.0"
+release = "3.0.0"
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration

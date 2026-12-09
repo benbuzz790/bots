@@ -4,10 +4,29 @@ This module provides utilities to make blocking operations (like API calls)
 interruptible with Ctrl-C (KeyboardInterrupt).
 """
 
+import ctypes
+import sys
 import threading
 from typing import Callable, TypeVar
 
 T = TypeVar("T")
+
+# How long to wait, after forwarding Ctrl+C, before saying that the operation is still running.
+STILL_RUNNING_NOTICE_SECONDS = 2.0
+
+
+def _raise_in_thread(thread: threading.Thread, exc_type: type) -> bool:
+    """Ask the interpreter to raise exc_type inside another thread.
+
+    The exception arrives when that thread next runs Python bytecode, which is the same
+    rule as for Ctrl+C on the main thread: a blocking C call has to return first.
+
+    Returns:
+        bool: True if the request was accepted (the thread is alive).
+    """
+    if thread.ident is None or not thread.is_alive():
+        return False
+    return ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread.ident), ctypes.py_object(exc_type)) == 1
 
 
 class InterruptibleOperation:
@@ -36,6 +55,13 @@ class InterruptibleOperation:
         Returns:
             The result of the function
 
+        Ctrl-C is forwarded to the function: KeyboardInterrupt is raised inside the
+        worker thread, so the function's own interrupt handling runs (a bot records a
+        result for every pending tool call), exactly as if it had been called on the
+        main thread. This call then waits for the worker to stop. It does not return
+        while the worker is still running unless the user presses Ctrl-C a second time,
+        and then it says that the operation is still running.
+
         Raises:
             KeyboardInterrupt: If Ctrl-C is pressed during execution
             Exception: Any exception raised by the function
@@ -59,9 +85,13 @@ class InterruptibleOperation:
                     re-raises instead of returning None.
             """
             try:
-                self._result = func(*args, **kwargs)
-            except (Exception, KeyboardInterrupt) as e:
-                self._exception = e
+                try:
+                    self._result = func(*args, **kwargs)
+                except (Exception, KeyboardInterrupt) as e:
+                    self._exception = e
+            except KeyboardInterrupt:
+                # A forwarded Ctrl+C that arrived after func had already finished.
+                pass
 
         self._thread = threading.Thread(target=target, daemon=True)
         self._thread.start()
@@ -71,17 +101,51 @@ class InterruptibleOperation:
             try:
                 self._thread.join(timeout=self.check_interval)
             except KeyboardInterrupt:
-                # Ctrl-C was pressed
                 self._interrupted = True
-                # Give the thread a moment to finish if it's close
-                self._thread.join(timeout=0.5)
-                raise KeyboardInterrupt("Operation interrupted by user")
+                self._stop_worker()
+                break
+
+        if self._interrupted:
+            if isinstance(self._exception, KeyboardInterrupt):
+                raise self._exception
+            # The worker finished (or failed) before the interrupt reached it. The user
+            # still asked to stop, so do not hand back a result as if nothing happened.
+            raise KeyboardInterrupt("Operation interrupted by user") from self._exception
 
         # Check if an exception occurred in the thread
         if self._exception is not None:
             raise self._exception
 
         return self._result
+
+    def _stop_worker(self) -> None:
+        """Forward Ctrl+C to the worker thread and wait until it has stopped.
+
+        Raises:
+            KeyboardInterrupt: If the user presses Ctrl+C again while the worker is
+                still running. The message says that the operation continues.
+        """
+        _raise_in_thread(self._thread, KeyboardInterrupt)
+        waited = 0.0
+        told = False
+        try:
+            while self._thread.is_alive():
+                self._thread.join(timeout=self.check_interval)
+                waited += self.check_interval
+                if not told and waited >= STILL_RUNNING_NOTICE_SECONDS and self._thread.is_alive():
+                    told = True
+                    print(
+                        "\nInterrupt sent. The current tool call is still running; waiting for it to stop. "
+                        "Press Ctrl+C again to stop waiting (the tool will keep running).",
+                        file=sys.stderr,
+                    )
+        except KeyboardInterrupt:
+            message = (
+                "Stopped waiting, but the interrupted operation is STILL RUNNING in the background "
+                "and can still change files. The conversation may be updated when it finishes."
+            )
+            print(f"\n{message}", file=sys.stderr)
+            raise KeyboardInterrupt(message) from None
 
 
 def make_interruptible(func: Callable[..., T], check_interval: float = 0.1) -> Callable[..., T]:

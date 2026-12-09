@@ -78,9 +78,10 @@ EXTRAS_REQUIRE: Dict[str, List[str]] = {
         "pytest-forked>=1.6.0",
         "pytest-mock>=3.15.0",
         "pytest-rerunfailures>=12.0",
-        # Code formatting
-        "black>=24.0.0",
-        "isort>=5.13.0",
+        "pytest-testmon>=2.1.0",
+        # Code formatting (pinned: must match .pre-commit-config.yaml and CI)
+        "black==26.12.0",
+        "isort==9.0.2",
         # Linting
         "flake8>=7.0.0",
         "mypy>=1.13.0",
@@ -91,6 +92,10 @@ EXTRAS_REQUIRE: Dict[str, List[str]] = {
         "sphinx-rtd-theme>=2.0.0",
         # Pre-commit hooks
         "pre-commit>=3.5.0",
+        # Encoding detection for tests
+        "chardet>=5.0.0",
+        # Git operations for tests
+        "GitPython>=3.1.45,<4.0",
     ],
     # Optional exporters for production observability
     "observability": [

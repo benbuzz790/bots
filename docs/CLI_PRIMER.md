@@ -122,7 +122,7 @@ The two functional prompts that need Python arguments, `prompt_for` and `par_dis
 
 ## Saving, loading, and undoing
 
-`/save` writes the whole bot to a `.bot` file, including the entire conversation tree, every tool as source code, and the configuration; `/load` restores it. Loading puts you back on the node where the bot was saved, even if the tree has other branches below or beside it. (Files saved by older versions don't record that position; they open at the most recent reply.) Both commands prompt for the filename: `/save` asks for a name (`.bot` is added if missing), and `/load` lists the `.bot` files in the current directory and accepts a filename or a number from that list.
+`/save` writes the whole bot to a `.bot` file, including the entire conversation tree, every tool as source code, and the configuration; `/load` restores it. Loading puts you back on the node where the bot was saved, even if the tree has other branches below or beside it, and every label in the tree works again, including labels on nodes above that one. (Files saved by older versions don't record that position; they open at the most recent reply.) Both commands prompt for the filename: `/save` asks for a name (`.bot` is added if missing), and `/load` lists the `.bot` files in the current directory and accepts a filename or a number from that list.
 
 ```text
 /save

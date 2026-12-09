@@ -32,6 +32,7 @@ class TestModelAvailability:
             "claude-opus-4-20250514",
         ],
     )
+    @pytest.mark.api
     def test_anthropic_model_availability(self, model_name):
         """Test that Anthropic models respond to a simple request.
 

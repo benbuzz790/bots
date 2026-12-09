@@ -7,8 +7,9 @@ Provides:
 - Helper functions for common tracing patterns
 """
 
+import logging
 import os
-from typing import Optional
+from typing import Any, Optional
 
 from opentelemetry import trace
 from opentelemetry.sdk.resources import SERVICE_NAME, Resource
@@ -22,9 +23,43 @@ from opentelemetry.sdk.trace.export import (
 
 from bots.observability.config import ObservabilityConfig, load_config_from_env
 
+logger = logging.getLogger(__name__)
+
+# Exporter names setup_tracing() can build. Anything else warns and exports nothing.
+SUPPORTED_EXPORTERS = ("console", "otlp", "none")
+
 # Global state
 _tracer_provider: Optional[TracerProvider] = None
 _initialized: bool = False
+
+
+class _LazyTracer:
+    """A tracer that looks up the active tracer provider each time it starts a span.
+
+    Modules create their tracer at import time (``tracer = get_tracer(__name__)``). A real
+    OpenTelemetry tracer is bound to the provider that existed at that moment, so a later
+    setup_tracing()/configure_exporter() would not reach spans from those modules. This
+    wrapper resolves the tracer when a span starts, so reconfiguring takes effect.
+    """
+
+    def __init__(self, name: str):
+        self._name = name
+
+    def _tracer(self) -> trace.Tracer:
+        if not _initialized:
+            setup_tracing()
+        if _tracer_provider is not None:
+            return _tracer_provider.get_tracer(self._name)
+        return trace.get_tracer(self._name)
+
+    def start_as_current_span(self, *args: Any, **kwargs: Any):
+        return self._tracer().start_as_current_span(*args, **kwargs)
+
+    def start_span(self, *args: Any, **kwargs: Any):
+        return self._tracer().start_span(*args, **kwargs)
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._tracer(), item)
 
 
 def is_tracing_enabled() -> bool:
@@ -45,19 +80,26 @@ def get_default_tracing_preference() -> bool:
     """Get the default tracing preference from environment.
 
     Checks BOTS_ENABLE_TRACING environment variable (not OTEL_SDK_DISABLED).
-    This is used by Bot.__init__ to determine the default tracing state.
+    Bot.__init__ uses this when ``enable_tracing`` is not given: set
+    BOTS_ENABLE_TRACING=false to make bots untraced unless they ask for tracing
+    with ``enable_tracing=True``. Unset, empty or any value other than
+    false/0/no/off means True.
 
     Returns:
         bool: True if tracing should be enabled by default, False otherwise
     """
-    return os.getenv("BOTS_ENABLE_TRACING", "true").lower() == "true"
+    raw = os.getenv("BOTS_ENABLE_TRACING", "true").strip().lower()
+    return raw not in ("false", "0", "no", "off")
 
 
 def setup_tracing(config: Optional[ObservabilityConfig] = None, exporter: Optional[SpanExporter] = ...) -> None:
     """Initialize OpenTelemetry tracing.
 
-    This function should be called once at application startup.
-    It's safe to call multiple times - subsequent calls are no-ops.
+    Called with no arguments it initializes once from the environment; further
+    no-argument calls are no-ops. Called with a ``config`` or an ``exporter`` it
+    always applies them, replacing an earlier setup (importing ``bots`` already
+    performs the no-argument setup). Spans started afterwards, including spans
+    from bots created earlier, use the new setup.
 
     Args:
         config: Optional configuration. If None, uses config from environment.
@@ -67,8 +109,11 @@ def setup_tracing(config: Optional[ObservabilityConfig] = None, exporter: Option
     """
     global _tracer_provider, _initialized
 
+    explicit = config is not None or exporter is not ...
     if _initialized:
-        return
+        if not explicit:
+            return
+        _reset_tracing()
 
     if config is None:
         config = load_config_from_env()
@@ -114,6 +159,16 @@ def setup_tracing(config: Optional[ObservabilityConfig] = None, exporter: Option
     elif config.exporter_type == "none":
         # No exporter - tracing is enabled but not exported
         pass
+    else:
+        # e.g. "jaeger": there is no built-in exporter for it. Say so rather than
+        # silently exporting nothing.
+        logger.warning(
+            "Unsupported trace exporter %r: no spans will be exported. Supported values for "
+            "BOTS_OTEL_EXPORTER are %s. For another backend, send OTLP to a collector "
+            "(Jaeger accepts OTLP directly) or pass an exporter object to setup_tracing(exporter=...).",
+            config.exporter_type,
+            ", ".join(SUPPORTED_EXPORTERS),
+        )
 
     # Set as global tracer provider
     trace.set_tracer_provider(_tracer_provider)
@@ -121,42 +176,59 @@ def setup_tracing(config: Optional[ObservabilityConfig] = None, exporter: Option
     _initialized = True
 
 
+def _reset_tracing() -> None:
+    """Forget the current setup so the next setup_tracing() builds a new provider."""
+    global _initialized, _tracer_provider
+
+    old_provider = _tracer_provider
+    _initialized = False
+    _tracer_provider = None
+
+    # OpenTelemetry allows the global provider to be set only once; clear that guard.
+    trace._TRACER_PROVIDER = None
+    trace._TRACER_PROVIDER_SET_ONCE = trace.Once()
+
+    if old_provider is not None:
+        try:
+            # Flush, but don't shut down: the caller may hand the same exporter object
+            # to the new setup.
+            old_provider.force_flush()
+        except Exception:
+            logger.debug("Flushing the previous tracer provider failed", exc_info=True)
+
+
 def get_tracer(name: str) -> trace.Tracer:
     """Get a tracer for the given module.
+
+    The returned tracer resolves the active tracer provider whenever it starts a
+    span, so it keeps working after setup_tracing()/configure_exporter() replace
+    the provider.
 
     Args:
         name: Name of the module (typically __name__)
 
     Returns:
-        Tracer: OpenTelemetry tracer instance
+        Tracer: tracer with the OpenTelemetry Tracer interface
     """
     # Ensure tracing is set up
     if not _initialized:
         setup_tracing()
 
-    return trace.get_tracer(name)
+    return _LazyTracer(name)
 
 
 def configure_exporter(exporter_type: str = None, exporter: SpanExporter = None, **kwargs) -> None:
     """Configure the trace exporter.
 
-    This allows runtime configuration of the exporter.
-    Must be called before any tracing occurs.
+    This allows runtime configuration of the exporter. It can be called at any
+    time, also after bots exist: spans started after the call use the new exporter.
 
     Args:
         exporter_type: Type of exporter ('console', 'otlp', 'none')
         exporter: Custom exporter instance (overrides exporter_type)
         **kwargs: Additional arguments for the exporter
     """
-    global _initialized, _tracer_provider
-
-    # Reset initialization
-    _initialized = False
-    _tracer_provider = None
-
-    # Reset the global tracer provider
-    trace._TRACER_PROVIDER = None
-    trace._TRACER_PROVIDER_SET_ONCE = trace.Once()
+    _reset_tracing()
 
     if exporter is not None:
         # Use custom exporter

@@ -18,7 +18,7 @@ import sys
 import textwrap
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # Disable console tracing output for CLI (too verbose)
 # Must be set BEFORE importing any bots modules that might initialize tracing
@@ -146,6 +146,47 @@ def input_with_esc(prompt: str = "") -> str:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
 
 
+def _broadcast_to_selected_leaves(
+    bot: Bot, leaves: List[ConversationNode], functional_prompt: Callable, params: Dict[str, Any]
+) -> Tuple[List[Optional[str]], List[Tuple[int, str]]]:
+    """Run a functional prompt once from each of the given leaves.
+
+    fp.broadcast_fp always runs on every leaf below the current node and takes no list of
+    leaves, so the CLI's leaf selection runs the pattern itself: one leaf at a time, on the
+    live bot, so the new nodes attach under each leaf. The bot returns to the node it started
+    on.
+
+    Args:
+        bot: The bot to run on.
+        leaves: The leaves the user selected.
+        functional_prompt: The pattern to run, called as functional_prompt(bot, **params).
+        params: Keyword arguments for the pattern.
+
+    Returns:
+        (responses, failures). responses has one entry per leaf: the final response, or None
+        if the pattern failed there. failures lists (leaf number, error text), numbered from 1.
+    """
+    original_conversation = bot.conversation
+    responses: List[Optional[str]] = []
+    failures: List[Tuple[int, str]] = []
+    try:
+        for number, leaf in enumerate(leaves, 1):
+            bot.conversation = leaf
+            try:
+                result = functional_prompt(bot, **params)
+            except Exception as e:
+                responses.append(None)
+                failures.append((number, f"{type(e).__name__}: {e}"))
+                continue
+            final = result[0] if isinstance(result, tuple) and len(result) == 2 else None
+            if isinstance(final, list):
+                final = next((r for r in reversed(final) if r), None)
+            responses.append(final)
+    finally:
+        bot.conversation = original_conversation
+    return responses, failures
+
+
 def _find_leaves_util(node: ConversationNode) -> List[ConversationNode]:
     """Utility function to recursively find all leaf nodes from a given node.
 
@@ -233,6 +274,53 @@ def _init_colors(color_mode: str = "auto"):
 _init_colors("auto")
 
 
+def _move_aside_files_blocking_stash(stash_ref: str) -> List[Tuple[str, str]]:
+    """Clear the way for the untracked files a stash holds.
+
+    A stash made with `git stash push -u` keeps untracked files in a third parent commit.
+    `git stash apply` fails, and applies nothing, if one of those files already exists in the
+    working directory. For each such file: an identical copy is removed (git writes it back),
+    and a different one is renamed to `<name>.before-stash` so nothing is lost.
+
+    Args:
+        stash_ref: The stash to apply, e.g. "stash@{0}".
+
+    Returns:
+        List of (original path, backup path) for the files that were renamed.
+    """
+    import subprocess
+
+    untracked_commit = f"{stash_ref}^3"
+    has_untracked = subprocess.run(["git", "rev-parse", "--verify", "--quiet", untracked_commit], capture_output=True)
+    if has_untracked.returncode != 0:
+        return []
+    top_level = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True)
+    root = top_level.stdout.strip()
+    listing = subprocess.run(["git", "ls-tree", "-r", "-z", "--name-only", untracked_commit], capture_output=True, check=True)
+    moved = []
+    for raw_path in listing.stdout.split(b"\0"):
+        if not raw_path:
+            continue
+        relative = raw_path.decode("utf-8", errors="surrogateescape")
+        target = os.path.join(root, relative)
+        if not os.path.isfile(target):
+            continue
+        stashed = subprocess.run(["git", "cat-file", "blob", f"{untracked_commit}:{relative}"], capture_output=True)
+        with open(target, "rb") as f:
+            current = f.read()
+        if stashed.returncode == 0 and stashed.stdout == current:
+            os.remove(target)
+            continue
+        backup = target + ".before-stash"
+        counter = 1
+        while os.path.exists(backup):
+            counter += 1
+            backup = f"{target}.before-stash{counter}"
+        os.replace(target, backup)
+        moved.append((relative, os.path.relpath(backup, root).replace(os.sep, "/")))
+    return moved
+
+
 def create_auto_stash() -> str:
     """Create an automatic git stash with AI-generated message based on current diff.
 
@@ -252,8 +340,19 @@ def create_auto_stash() -> str:
             return f"Error getting git diff: {staged_diff_result.stderr or unstaged_diff_result.stderr}"
         staged_diff = staged_diff_result.stdout.strip()
         unstaged_diff = unstaged_diff_result.stdout.strip()
+        # New files git does not track yet are part of the checkpoint too: a bot can edit
+        # or delete them like any other file. Ignored files are left alone.
+        untracked_result = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard"], capture_output=True, text=True, timeout=10
+        )
+        if untracked_result.returncode != 0:
+            return f"Error listing untracked files: {untracked_result.stderr}"
+        untracked_files = [line for line in untracked_result.stdout.splitlines() if line.strip()]
         # Combine both diffs for analysis, but prefer staged if available
         diff_content = staged_diff if staged_diff else unstaged_diff
+        if untracked_files:
+            listing = "\n".join(untracked_files[:50])
+            diff_content = f"{diff_content}\n\nNew untracked files:\n{listing}".strip()
         if not diff_content:
             return "No changes to stash"
         # Generate stash message using Haiku
@@ -277,12 +376,12 @@ def create_auto_stash() -> str:
         except Exception:
             # Use fallback message if AI generation fails
             pass
-        # Create the stash - this will stash both staged and unstaged changes
+        # Create the stash: staged, unstaged and untracked (-u) changes
         stash_result = subprocess.run(
-            ["git", "stash", "push", "-m", stash_message],
+            ["git", "stash", "push", "-u", "-m", stash_message],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=60,
         )
         if stash_result.returncode != 0:
             return f"Error creating stash: {stash_result.stderr}"
@@ -293,10 +392,14 @@ def create_auto_stash() -> str:
             ["git", "stash", "apply"],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=60,
         )
         if apply_result.returncode != 0:
-            return f"Stash created but failed to reapply: {apply_result.stderr}"
+            return (
+                f"Stash created but failed to reapply: {apply_result.stderr}\n"
+                "Your changes (including new untracked files) are in the stash, not in the working "
+                "directory. Run 'git stash apply' to get them back."
+            )
 
         return f"Auto-stash created: {stash_message}"
     except subprocess.TimeoutExpired:
@@ -1622,18 +1725,36 @@ class StateHandler:
             context.labeled_nodes = {}
             self._rebuild_labels(new_bot.conversation, context)
             context.cached_leaves = []
-            msg = f"Bot loaded from {filename}. Conversation restored to most recent message."
+            # Bot.load puts the conversation at the node it was saved on (older saves
+            # without a recorded position open at the last leaf).
+            msg = f"Bot loaded from {filename}. Conversation resumed at the node where it was saved."
             return {"type": "system", "message": msg}
         except Exception as e:
             return {"type": "error", "message": f"Error loading bot: {str(e)}"}
 
     def _rebuild_labels(self, node: ConversationNode, context: CLIContext):
-        """Recursively rebuild labeled nodes from conversation tree."""
-        if hasattr(node, "labels"):
-            for label in node.labels:
-                context.labeled_nodes[label] = node
-        for reply in node.replies:
-            self._rebuild_labels(reply, context)
+        """Rebuild context.labeled_nodes from the whole conversation tree.
+
+        ``node`` may be any node of the tree. A loaded bot sits at the node it was
+        saved on, which is usually deep in the tree, so the walk starts at the root:
+        starting at ``node`` would lose every label on the nodes above it and on
+        other branches.
+        """
+        root = node
+        seen = {id(root)}
+        while isinstance(getattr(root, "parent", None), ConversationNode) and id(root.parent) not in seen:
+            root = root.parent
+            seen.add(id(root))
+        self._collect_labels(root, context)
+
+    def _collect_labels(self, node: ConversationNode, context: CLIContext):
+        """Record the labels of ``node`` and of every node below it."""
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            for label in getattr(current, "labels", None) or []:
+                context.labeled_nodes[label] = current
+            stack.extend(getattr(current, "replies", None) or [])
 
 
 class SystemHandler:
@@ -1975,10 +2096,18 @@ class SystemHandler:
             if not stash_to_apply:
                 return f"Stash '{stash_identifier}' not found"
 
+            # A stash made with -u also holds untracked files. Git refuses to apply it while
+            # a file of the same name exists, so move those out of the way first.
+            moved_aside = _move_aside_files_blocking_stash(stash_to_apply)
+
             # Apply the stash
             subprocess.run(["git", "stash", "apply", stash_to_apply], check=True, capture_output=True)
 
-            return f"Successfully applied {stash_to_apply}"
+            message = f"Successfully applied {stash_to_apply}"
+            if moved_aside:
+                kept = "\n".join(f"  {original} -> {backup}" for original, backup in moved_aside)
+                message += f"\nFiles replaced by the stashed version (the previous version was kept):\n{kept}"
+            return message
 
         except subprocess.CalledProcessError as e:
             return f"Git error: {e.stderr.decode() if e.stderr else str(e)}"
@@ -2122,13 +2251,13 @@ class SystemHandler:
 
         for engine in [e for e in Engines if not e.retired and not e.is_latest_shortcut and not e.spec.alias_for]:
             info = engine.get_info()
-            stars = "â­" * info["intelligence"]
+            stars = "⭐" * info["intelligence"]
             cost_str = f"${info['cost_input']:.2f} / ${info['cost_output']:.2f}"
 
             output.append(f"{engine.value:<45} {info['provider']:<12} {stars:<15} " f"{info['max_tokens']:<12} {cost_str:<20}")
 
         output.append("=" * 100)
-        output.append("\nIntelligence: â­ = fast/cheap, â­â­ = balanced, â­â­â­ = most capable")
+        output.append("\nIntelligence: ⭐ = fast/cheap, ⭐⭐ = balanced, ⭐⭐⭐ = most capable")
         output.append("Cost format: input / output per 1M tokens\n")
 
         return "\n".join(output)
@@ -2454,11 +2583,13 @@ class DynamicFunctionalPromptHandler:
             if params is None:
                 return "Parameter collection cancelled"
             print(f"\nBroadcasting {fp_name} to {len(target_leaves)} leaves...")
-            callback = context.callbacks.get_standard_callback()
-            responses, nodes = fp.broadcast_fp(
-                bot=bot, leaves=target_leaves, functional_prompt=fp_func, callback=callback, **params
-            )
-            print(f"\nBroadcast complete! Generated {len(responses)} responses")
+            # _callback_type is a note from the parameter collector, not an argument of the pattern.
+            callback_type = params.pop("_callback_type", "list")
+            if "callback" in inspect.signature(fp_func).parameters and callback_type != "single":
+                params["callback"] = context.callbacks.get_standard_callback()
+            context.conversation_backup = bot.conversation
+            responses, failures = _broadcast_to_selected_leaves(bot, target_leaves, fp_func, params)
+            succeeded = len(target_leaves) - len(failures)
             for i, response in enumerate(responses, 1):
                 if response:
                     print(f"\nResponse {i}:")
@@ -2470,7 +2601,15 @@ class DynamicFunctionalPromptHandler:
                         COLOR_ASSISTANT,
                         newline_after_name=False,
                     )
-            return f"Broadcast complete with {len(responses)} responses"
+            if not failures:
+                return f"Broadcast complete: {fp_name} ran on {succeeded} of {len(target_leaves)} leaves"
+            details = "\n".join(f"  Leaf {number}: {error}" for number, error in failures)
+            if succeeded == 0:
+                return f"Broadcast failed: {fp_name} failed on all {len(target_leaves)} leaves\n{details}"
+            return (
+                f"Broadcast finished with errors: {fp_name} ran on {succeeded} of {len(target_leaves)} leaves, "
+                f"{len(failures)} failed\n{details}"
+            )
         except Exception as e:
             return f"Error in broadcast_fp: {str(e)}"
 
@@ -3211,9 +3350,9 @@ def parse_args():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=textwrap.dedent("""
              Examples:
-             python -m bots.dev.cli_combined                    # Start with new bot
-             python -m bots.dev.cli_combined mybot.bot          # Load bot from file
-             python -m bots.dev.cli_combined saved_conversation # Load bot (auto-adds .bot extension)
+             python -m bots.dev                    # Start with new bot
+             python -m bots.dev mybot.bot          # Load bot from file
+             python -m bots.dev saved_conversation # Load bot (auto-adds .bot extension)
              """.strip()),
     )
     parser.add_argument("filename", nargs="?", help="Bot file to load (.bot extension will be added if not present)")

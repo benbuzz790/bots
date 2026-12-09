@@ -25,7 +25,9 @@ PROVIDER_DISCOUNTS = {
         "batch_discount": 0.50,  # 50% on both input and output
     },
     "google": {
-        "cache_discount": 0.75,  # 75% savings on cached tokens
+        # Cached tokens cost 10% of the input price (e.g. gemini-2.5-flash-lite $0.01 vs $0.10,
+        # gemini-3-flash-preview $0.05 vs $0.50): ai.google.dev/gemini-api/docs/pricing, Dec 2026.
+        "cache_discount": 0.90,
         "batch_discount": 0.50,  # 50% on both input and output
     },
 }

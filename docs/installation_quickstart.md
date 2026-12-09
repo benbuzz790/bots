@@ -37,7 +37,7 @@ $env:ANTHROPIC_API_KEY="your-key-here"
 
 Use `OPENAI_API_KEY` for OpenAI and `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) for Gemini, instead of or in addition to the Anthropic key.
 
-`bots.AnthropicBot()` uses the latest Claude Sonnet by default. It asks the Anthropic API which model that is, so creating a bot needs the key and a network connection. Pass `model_engine=bots.Engines.CLAUDE46_SONNET` (or any other specific model) to skip the lookup. The other providers are `bots.ChatGPT_Bot`, which defaults to `gpt-4.1`, and `GeminiBot` from `bots.foundation.gemini_bots`.
+`bots.AnthropicBot()` uses the latest Claude Sonnet by default. It asks the Anthropic API which model that is, so creating a bot needs the key and a network connection. Pass `model_engine=bots.Engines.CLAUDE46_SONNET` (or any other specific model) to skip the lookup. The other providers are `bots.ChatGPT_Bot`, which defaults to `gpt-4.1`, and `bots.GeminiBot`, which defaults to Gemini 2.5 Flash.
 
 ## Level 1: a bot and a tool
 

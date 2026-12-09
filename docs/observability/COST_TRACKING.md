@@ -55,7 +55,7 @@ cache_cost = (cache_read_tokens     / 1_000_000) * input_price * (1 - cache_disc
 |----------|--------------------|---------------------|---------------------------------|
 | Anthropic | 90% | 1.25x | read $0.30, write $3.75 per 1M |
 | OpenAI | 50% | none | read $1.50 per 1M |
-| Google | 75% | none | read $0.75 per 1M |
+| Google | 90% | none | read $0.30 per 1M |
 
 A cache read is cheaper than normal input. A cache write is more expensive on Anthropic, so caching pays off from the second request.
 
@@ -175,10 +175,14 @@ To attribute cost to individual bots, see [Per-Bot Tracking](../observability_pe
 | Bot | Tokens | Cost |
 |-----|--------|------|
 | `AnthropicBot` | input, output, cached | Includes cache read discount, cache write premium and the long-context tier |
-| `ChatGPT_Bot` | input, output | All prompt tokens at the normal input price. Cached-input discounts are not applied. |
-| `GeminiBot` | input, output | All prompt tokens at the normal input price. Cached-input discounts are not applied. |
+| `ChatGPT_Bot` | input, output, cached | Includes the cache read discount, from `usage.prompt_tokens_details.cached_tokens` |
+| `GeminiBot` | input, output, cached | Includes the cache read discount, from `usage_metadata.cached_content_token_count` |
 
-For OpenAI and Gemini, the recorded cost can therefore be higher than the bill when the provider caches part of the prompt.
+For all three bots, `input` is the uncached part of the prompt and `cached` is counted on top of it. OpenAI and Gemini report cached tokens as a part of the prompt count, so the bots subtract them before recording.
+
+`GeminiBot` records `candidates_token_count` plus `thoughts_token_count` as output: Google bills thinking tokens at the output rate.
+
+One limit remains: the cache discount is one figure per provider, not per model. OpenAI's 50% is the registry's figure for the models listed above; OpenAI's current price list no longer shows those models, so it could not be rechecked, and newer OpenAI models have a larger discount.
 
 ### Manual Cost Calculation
 
@@ -505,11 +509,13 @@ for task in tasks:
 
 ### OpenAI
 
-- The registry holds a 50% cache read discount, but `ChatGPT_Bot` does not report cached tokens. Recorded cost uses the normal input price for the whole prompt.
+- Cache reads cost 50% of the input price (one figure for every OpenAI model in the registry).
+- Caching is automatic. `ChatGPT_Bot` reads the cached token count from each response, and the recorded cost includes the discount.
 
 ### Google (Gemini)
 
-- The registry holds a 75% cache read discount, but `GeminiBot` does not report cached tokens. Recorded cost uses the normal input price for the whole prompt.
+- Cache reads cost 10% of the input price (Google's price list, December 2026).
+- `GeminiBot` reads the cached token count from each response, and the recorded cost includes the discount. The hourly storage price of explicit caches is not recorded.
 
 ---
 

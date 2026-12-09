@@ -212,14 +212,14 @@ class TestCalculateCost:
         assert cost_with_cache == pytest.approx(1.25, abs=0.01)
 
     def test_cache_discount_google(self):
-        """Test 75% cache discount for Google."""
+        """Test 90% cache discount for Google."""
         # Without cache: 1M tokens = $1.25
         cost_no_cache = calculate_cost("google", "gemini-2.5-pro", 1_000_000, 0)
         assert cost_no_cache == 1.25
 
-        # With cache: 1M input tokens, all cached = $0.3125 (75% discount means 25% cost)
+        # With cache: 1M input tokens, all cached = $0.125 (90% discount means 10% cost)
         cost_with_cache = calculate_cost("google", "gemini-2.5-pro", 0, 0, cache_read_tokens=1_000_000)
-        assert cost_with_cache == pytest.approx(0.3125, abs=0.01)
+        assert cost_with_cache == pytest.approx(0.125, abs=0.001)
 
     def test_batch_discount(self):
         """Test 50% batch API discount for all providers."""

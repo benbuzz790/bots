@@ -71,8 +71,10 @@ def test_par_branch_structure() -> None:
     assert len(nodes) == len(prompts)
     assert len(original_node.replies) == len(prompts)
     for node in nodes:
-        assert node.parent == original_node
-        assert node in original_node.replies
+        # par_branch returns response nodes, like branch(): the prompt node is the parent
+        assert node.role == "assistant"
+        assert node.parent.parent == original_node
+        assert node.parent in original_node.replies
 
 
 def test_par_branch_while_structure() -> None:
@@ -123,19 +125,20 @@ def test_par_branch_while_structure() -> None:
     print("\nConversation structure:")
     print(f"Original node has {len(original_node.replies)} replies")
     for i, node in enumerate(nodes):
-        print(f"\nBranch {i}:")
-        print(f"Parent is original_node: {node.parent == original_node}")
-        print(f"In replies list: {node in original_node.replies}")
+        # par_branch_while returns each branch's final response node, like branch_while().
+        # Walk up from it to the original node and count the responses on the way.
+        assert node.role == "assistant"
+        assert not node.replies, "the returned node is the end of its branch"
         current = node
+        branch_start = node
         response_count = 0
-        print("\nResponse chain:")
-        while current:
-            response_count += 1
-            print(f"  Node {response_count}: {current.content[:50]}...")
-            if not current.replies:
-                break
-            current = current.replies[0]
-        print(f"Total responses in chain: {response_count}")
+        while current is not None and current is not original_node:
+            if current.role == "assistant":
+                response_count += 1
+            branch_start = current
+            current = current.parent
+        assert current is original_node, f"branch {i} is not attached to the original node"
+        assert branch_start in original_node.replies
         expected_msg = f"Expected multiple responses in branch {i}"
         actual_msg = f"got {response_count}"
         assert response_count > 1, f"{expected_msg}, {actual_msg}"
@@ -215,5 +218,5 @@ def test_error_handling() -> None:
     assert None in nodes
     valid_nodes = [n for n in nodes if n is not None]
     for node in valid_nodes:
-        assert node.parent == original_node
-        assert node in original_node.replies
+        assert node.parent.parent == original_node
+        assert node.parent in original_node.replies

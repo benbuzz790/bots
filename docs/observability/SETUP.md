@@ -41,7 +41,7 @@ response = bot.respond("Hello!")
 export OTEL_SDK_DISABLED=true   # no tracing, and no metrics unless BOTS_OTEL_METRICS_ENABLED=true
 ```
 
-To disable tracing for one bot only, pass `enable_tracing=False` to its constructor.
+To disable tracing for one bot only, pass `enable_tracing=False` to its constructor. That bot then creates no spans at all: no response or API spans, and no tool spans.
 
 ### What is recorded
 
@@ -249,7 +249,7 @@ export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
 
 Open <http://localhost:16686> in your browser. The service name is `bots` unless you set `OTEL_SERVICE_NAME`.
 
-Jaeger accepts OTLP directly, so this is the only supported route. `BOTS_OTEL_EXPORTER=jaeger` is not implemented: with that value, no spans are exported.
+Jaeger accepts OTLP directly, so this is the only supported route. There is no `jaeger` exporter: `BOTS_OTEL_EXPORTER=jaeger` logs a warning that names the supported values, and no spans are exported.
 
 ### Jaeger UI Features
 
@@ -409,7 +409,7 @@ rate(bot_errors_total[5m])
 rate(bot_tokens_used[5m])
 ```
 
-Prometheus replaces the dots in metric names with underscores (`bot.tokens_used` becomes `bot_tokens_used`). `bot_response_time` and `bot_message_building_duration` have no data unless your own code records them; see [DASHBOARDS.md](DASHBOARDS.md#available-metrics).
+Prometheus replaces the dots in metric names with underscores (`bot.tokens_used` becomes `bot_tokens_used`). See [DASHBOARDS.md](DASHBOARDS.md#available-metrics) for the full list.
 
 ### Alerting Rules
 
@@ -907,7 +907,19 @@ The agent or collector adds the provider's credentials and converts the trace fo
 
 ### Custom exporters
 
-To use any other OpenTelemetry span exporter in the same process, add it to the tracer provider after you import `bots`:
+To use any other OpenTelemetry span exporter in the same process, pass it to `configure_exporter`:
+
+```python
+from bots.observability.tracing import configure_exporter
+
+from my_backend import MySpanExporter  # any opentelemetry SpanExporter
+
+configure_exporter(exporter=MySpanExporter())
+```
+
+`setup_tracing(exporter=MySpanExporter())` does the same. Both can be called at any time, also after `import bots` and after bots exist: spans that start after the call go to the new exporter. Each call replaces the previous setup, so the earlier exporter gets no more spans. `configure_exporter("otlp", endpoint="http://collector:4317")` switches between the built-in exporters in the same way.
+
+A custom exporter is attached with a `SimpleSpanProcessor`, which exports each span when it ends. To batch spans, or to keep the configured exporter and add a second one, add a processor to the active provider instead:
 
 ```python
 from opentelemetry import trace
@@ -915,23 +927,20 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
 import bots  # initializes tracing
 
-from my_backend import MySpanExporter  # any opentelemetry SpanExporter
-
 trace.get_tracer_provider().add_span_processor(BatchSpanProcessor(MySpanExporter()))
 ```
 
-This works only while tracing is enabled (`OTEL_SDK_DISABLED` is not `true`).
+All of this works only while tracing is enabled (`OTEL_SDK_DISABLED` is not `true`).
 
-Do not rely on `setup_tracing(exporter=...)` or `configure_exporter(...)` for this. Tracing is already initialized when `bots` is imported, so `setup_tracing` does nothing. `configure_exporter` installs a new provider, but the bots keep the tracers that they got from the first one.
-
-For metrics, pass your own reader before any bot is used:
+For metrics, pass your own reader with `configure_metrics`. You can call it at any time:
 
 ```python
 from bots.observability import metrics
 
-metrics.reset_metrics()
-metrics.setup_metrics(reader=my_metric_reader)  # any opentelemetry MetricReader
+metrics.configure_metrics(reader=my_metric_reader)  # any opentelemetry MetricReader
 ```
+
+`configure_metrics` replaces the reader and keeps the session totals (`get_total_tokens`, `get_total_cost` and the per-bot totals). The metrics module uses a `MeterProvider` of its own and never installs it as the OpenTelemetry global meter provider, so your application's own global provider, and any other instrumentation that uses it, is not affected. `reset_metrics()` is for tests: it also clears the totals.
 
 ---
 
@@ -949,8 +958,9 @@ Set these before Python starts.
 | `BOTS_OTEL_METRICS_EXPORTER` | `none` | Metrics exporter: `console`, `otlp` or `none` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | exporter default (`http://localhost:4317`) | OTLP endpoint for traces and metrics |
 | `OTEL_SERVICE_NAME` | `bots` | Service name on traces and metrics |
+| `BOTS_ENABLE_TRACING` | `true` | `false` (or `0`, `no`, `off`): bots created without `enable_tracing` are not traced. A bot created with `enable_tracing=True` is still traced. |
 
-The values `jaeger` (traces) and `prometheus` (metrics) are accepted but not implemented; they export nothing. `OTEL_EXPORTER_JAEGER_ENDPOINT` is read but not used.
+Any other exporter value, such as `jaeger` or `prometheus`, logs a warning that names the supported values, and nothing is exported. `OTEL_EXPORTER_JAEGER_ENDPOINT` is read but not used.
 
 ### Read by the OpenTelemetry SDK and exporters
 
@@ -981,7 +991,11 @@ print(f"Tracing enabled: {is_tracing_enabled()}")
 env | grep OTEL
 ```
 
-**Check when the variables were set.** They must be in the environment before `bots` is imported. `os.environ[...] = ...` after the import has no effect.
+**Check when the variables were set.** They must be in the environment before `bots` is imported. `os.environ[...] = ...` after the import has no effect on the exporter; call `configure_exporter(...)` to change it at run time (see [Custom exporters](#custom-exporters)).
+
+**Check `BOTS_ENABLE_TRACING`.** If it is `false`, only bots created with `enable_tracing=True` are traced.
+
+**Check the log for an "Unsupported trace exporter" warning.** A misspelled or unsupported `BOTS_OTEL_EXPORTER` value exports nothing.
 
 **In the CLI,** console span export is always off. Use OTLP there.
 
@@ -1041,7 +1055,7 @@ export OTEL_BSP_SCHEDULE_DELAY=5000
 export OTEL_SDK_DISABLED=true
 ```
 
-or, for one bot, `AnthropicBot(enable_tracing=False)`.
+or, for one bot, `AnthropicBot(enable_tracing=False)`. This turns off all spans of that bot, tool spans included. Metrics are still recorded.
 
 ---
 

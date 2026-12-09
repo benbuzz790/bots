@@ -27,6 +27,8 @@ from bots.foundation.base import (
     Engines,
     Mailbox,
     ToolHandler,
+    _metrics_bot_id,
+    bot_step,
 )
 
 # Import OpenTelemetry tracing
@@ -93,6 +95,13 @@ def _tool_result_record(request: Dict[str, Any], output: Dict[str, Any]) -> Dict
         "content": json.dumps(output, default=str),
         "functionResponse": function_response,
     }
+
+
+def _token_count(value: Any) -> int:
+    """A usage field as a token count: 0 when it is absent (None) or not a non-negative int."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
 
 
 def _response_text(response: Any) -> str:
@@ -328,7 +337,9 @@ class GeminiMailbox(Mailbox):
             The API response object from Gemini
         """
         self._ensure_client(bot)
-        messages = bot.conversation._build_messages()
+        with bot_step(bot, "build_messages"):
+            messages = bot.conversation._build_messages()
+        bot_id = _metrics_bot_id(bot)
         tools = bot.tool_handler.tools if bot.tool_handler else None
         tool_decls = []
         if tools:
@@ -360,23 +371,40 @@ class GeminiMailbox(Mailbox):
                 try:
                     usage = response.usage_metadata
 
-                    # Record token usage
-                    input_tokens = getattr(usage, "prompt_token_count", 0)
-                    output_tokens = getattr(usage, "candidates_token_count", 0)
+                    # prompt_token_count includes the tokens served from cached content, which
+                    # are billed at a discount. Record and price the two parts separately, as
+                    # the Anthropic bot does (input = uncached part, cached on top).
+                    prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0
+                    output_tokens = getattr(usage, "candidates_token_count", 0) or 0
+                    # Thinking tokens are reported apart from candidates_token_count and billed
+                    # at the output rate ("Output price (including thinking tokens)" in the
+                    # Gemini API pricing), so they count as output here.
+                    output_tokens += _token_count(getattr(usage, "thoughts_token_count", 0))
+                    cached_tokens = getattr(usage, "cached_content_token_count", 0)
+                    if not isinstance(cached_tokens, int) or isinstance(cached_tokens, bool) or cached_tokens < 0:
+                        cached_tokens = 0  # field absent (None) or not a count
+                    cached_tokens = min(prompt_tokens, cached_tokens)
+                    input_tokens = prompt_tokens - cached_tokens
 
+                    model_name = str(bot.model_engine.value) if hasattr(bot.model_engine, "value") else str(bot.model_engine)
                     metrics.record_tokens(
                         input_tokens,
                         output_tokens,
                         provider="google",
-                        model=str(bot.model_engine.value) if hasattr(bot.model_engine, "value") else str(bot.model_engine),
+                        model=model_name,
+                        cached_tokens=cached_tokens,
+                        bot_id=bot_id,
                     )
 
                     # Calculate and record cost
-                    model_name = str(bot.model_engine.value) if hasattr(bot.model_engine, "value") else str(bot.model_engine)
                     cost = calculate_cost(
-                        provider="google", model=model_name, input_tokens=input_tokens, output_tokens=output_tokens
+                        provider="google",
+                        model=model_name,
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
+                        cache_read_tokens=cached_tokens,
                     )
-                    metrics.record_cost(cost, provider="google", model=model_name)
+                    metrics.record_cost(cost, provider="google", model=model_name, bot_id=bot_id)
 
                 except Exception as e:
                     logger.warning(f"Failed to record metrics: {e}")
@@ -386,7 +414,9 @@ class GeminiMailbox(Mailbox):
                 try:
                     api_duration = time.time() - api_start_time
                     model_name = str(bot.model_engine.value) if hasattr(bot.model_engine, "value") else str(bot.model_engine)
-                    metrics.record_api_call(duration=api_duration, provider="google", model=model_name, status="success")
+                    metrics.record_api_call(
+                        duration=api_duration, provider="google", model=model_name, status="success", bot_id=bot_id
+                    )
                 except Exception as e:
                     logger.warning(f"Failed to record API metrics: {e}")
 
@@ -397,11 +427,13 @@ class GeminiMailbox(Mailbox):
             if METRICS_AVAILABLE:
                 try:
                     model_name = str(bot.model_engine.value) if hasattr(bot.model_engine, "value") else str(bot.model_engine)
-                    metrics.record_error(error_type=type(e).__name__, provider="google", operation="api_call")
+                    metrics.record_error(error_type=type(e).__name__, provider="google", operation="api_call", bot_id=bot_id)
 
                     # Record failed API call
                     api_duration = time.time() - api_start_time
-                    metrics.record_api_call(duration=api_duration, provider="google", model=model_name, status="error")
+                    metrics.record_api_call(
+                        duration=api_duration, provider="google", model=model_name, status="error", bot_id=bot_id
+                    )
                 except Exception:
                     pass
 
@@ -438,16 +470,17 @@ class GeminiMailbox(Mailbox):
             # Results belong on the node that holds these calls. A tool such as branch_self
             # can move bot.conversation while it runs (and leave it moved if interrupted).
             calling_node = bot.conversation
-            calling_node._add_tool_calls(requests)
             try:
-                results = handler.exec_requests()
+                calling_node._add_tool_calls(requests)
+                # Runs the tools and stores a result for every call, whenever Ctrl+C arrives
+                # (during a tool, or after the tools but before the results are stored).
+                handler.exec_requests_for(calling_node)
             except KeyboardInterrupt:
-                # Keep finished and cancelled results on the calling node, then let Ctrl+C through.
-                calling_node._add_tool_results(handler.results)
+                handler.store_interrupted_results(calling_node)
                 raise
-            calling_node._add_tool_results(results)
             handler.clear()
-            response = self.send_message(bot)
+            # Through the bot, so on_api_call_start/on_api_call_error also fire for follow-up calls.
+            response = bot._call_api() if hasattr(bot, "_call_api") else self.send_message(bot)
             rounds += 1
 
 

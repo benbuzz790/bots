@@ -104,7 +104,7 @@ responses, nodes = fp.par_branch_while(
 )
 ```
 
-The parallel variants make a copy of the bot per branch for thread safety, then attach each branch's replies back to the original tree. A branch that fails comes back as `None` in the results rather than taking down the whole call. They're fast, but running many at once can hit your provider's rate limits, so scale the width to your quota.
+The parallel variants make a copy of the bot per branch for thread safety, then attach each branch's replies back to the original tree. They return the same nodes as the serial versions: `par_branch` returns each branch's response node, and `par_branch_while` returns each branch's final response node. A branch that fails comes back as `None` in the results rather than taking down the whole call. They're fast, but running many at once can hit your provider's rate limits, so scale the width to your quota.
 
 ## prompt_for: prompts built from data
 
@@ -216,6 +216,8 @@ A stop condition is any function from a bot to a boolean. The library ships the 
 - `error_in_response` — stop if the reply contains "error", "failed", "exception", "traceback", or "syntax".
 - `no_new_tools_used` — stop when a turn uses tools, but none the previous turn didn't already use.
 - `five_iterations` — stop on the fifth check. A simple cap on a loop.
+
+The last two keep state on the bot between checks. Every loop clears that state before it starts: each `prompt_while`, each step of `chain_while`, and each branch of `branch_while` and `par_branch_while`. A loop that ended early does not shorten the next one.
 
 Writing your own is just writing a function. This one stops when the bot states a confidence level:
 

@@ -924,8 +924,19 @@ class TestSaveLoadAnthropic(unittest.TestCase):
         response = self.bot.respond("Please create 2 branches with prompts ['Hello', 'Goodbye']")
         # Should not contain error about not finding calling bot
         self.assertNotIn("Error: Could not find calling bot", response)
-        # Should indicate successful branching
-        self.assertIn("branch", response.lower())
+        # The model must have called branch_self. Check the conversation, not the reply text:
+        # the reply is the model's own wording and can be empty ("~") after a tool call.
+        root = self.bot.conversation
+        while root.parent is not None:
+            root = root.parent
+        pending, calls, results = [root], [], []
+        while pending:
+            node = pending.pop()
+            calls.extend(node.tool_calls or [])
+            results.extend(node.tool_results or [])
+            pending.extend(node.replies)
+        self.assertIn("branch_self", str(calls))
+        self.assertNotIn("Error: Could not find calling bot", str(results))
 
     @pytest.mark.api
     def test_self_tools_add_tools_functionality(self) -> None:
