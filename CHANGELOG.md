@@ -39,7 +39,12 @@ All notable changes to this project will be documented in this file.
     - The Google cache discount is 90% (cached tokens cost 10% of the input price), not 75%.
     - Auto-stash includes untracked files (`git stash push -u`).
     - `/load_stash` renames an existing untracked file that differs from the stashed copy to `<name>.before-stash`, so git can restore the stashed copy. This covers only untracked files in the stash. A conflict in a tracked file can still make the apply fail. A file whose bytes match the stashed copy is removed without a backup, even if its permissions differ.
-- **Behaviour change:** the `subagent` tool now starts a fresh agent (same class, model, settings, tools and API key) with an empty conversation, instead of a copy of the calling bot. The subagent no longer sees the caller's conversation, so each task must carry its own context, and its work is no longer grafted into the caller's tree; only its final response comes back as the tool result. Use `branch_self` for work that needs the current conversation (#266).
+- Fixed five open bugs:
+  - **Metrics display:** the CLI shows the metrics of each API call once, read from the bot's own `last_metrics`. Before, it read a shared slot that every reader cleared, so it could show the previous message's numbers or none, and `/auto` skipped the first response (#205).
+  - **Backups of long conversations:** copying a bot (`bot * 1`, `copy.deepcopy`, the CLI backup) no longer hits the recursion limit on long conversations. Before, such a backup could quietly share the live conversation instead of copying it. If a copy fails, the bot keeps its callbacks and API key (#226).
+  - **Branching from a tool call:** a new message sent from an assistant node that called tools (after `/up`, `/left` or `/right`) now carries that node's tool results, so Anthropic no longer rejects it with `tool_use` ids without `tool_result` blocks (#253).
+  - **`repair_mojibake`:** repairs any UTF-8 text that was decoded as cp1252 or latin-1, including text garbled more than once, and leaves valid accented, CJK and emoji text alone. Files keep their CRLF line endings (#268).
+  - **Behaviour change:** the `subagent` tool now starts a fresh agent (same class, model, settings, tools and API key) with an empty conversation, instead of a copy of the calling bot. The subagent no longer sees the caller's conversation, so each task must carry its own context, and its work is no longer grafted into the caller's tree; only its final response comes back as the tool result. Use `branch_self` for work that needs the current conversation (#266).
 
 ## [3.0.0] - 2025-10-03
 
