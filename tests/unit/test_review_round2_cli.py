@@ -147,7 +147,6 @@ def _auto_context(threshold):
 def _run_auto(monkeypatch, context, per_response_metrics, tool_rounds):
     """Run CommandHandler.auto against a fake bot; return the prompts it sent."""
     import bots.dev.cli as cli
-    import bots.observability.metrics as metrics
 
     sent = []
     queue = list(per_response_metrics)
@@ -157,18 +156,17 @@ def _run_auto(monkeypatch, context, per_response_metrics, tool_rounds):
         def __init__(self):
             self.conversation = object()
             self.tool_handler = SimpleNamespace(requests=["call"])
+            self.last_metrics = None
 
         def respond(self, prompt):
             sent.append(prompt)
+            # /auto reads each response's metrics from the bot's own last_metrics
+            self.last_metrics = queue.pop(0) if queue else {"input_tokens": 0, "cached_tokens": 0}
             state["rounds"] -= 1
             if state["rounds"] < 0:
                 self.tool_handler.requests = []
             return "reply"
 
-    def get_and_clear():
-        return queue.pop(0) if queue else {"input_tokens": 0, "cached_tokens": 0}
-
-    monkeypatch.setattr(metrics, "get_and_clear_last_metrics", get_and_clear)
     monkeypatch.setattr(cli, "setup_raw_mode", lambda: None)
     monkeypatch.setattr(cli, "restore_terminal", lambda settings: None)
     monkeypatch.setattr(cli, "check_for_interrupt", lambda: False)

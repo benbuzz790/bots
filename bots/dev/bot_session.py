@@ -328,14 +328,11 @@ class BotSession:
             # Execute the chat
             responses, _nodes = fp.chain(bot, [user_input], callback=callback)
 
-            # Capture metrics after the response
-            try:
-                from bots.observability import metrics
-
-                self.context.last_message_metrics = metrics.get_and_clear_last_metrics()
-            except Exception as e:
-                if self.context.config.verbose:
-                    print(f"Warning: metrics.get_and_clear_last_metrics failed: {e}")
+            # Keep this bot's own metrics for the message (the display callback has
+            # already shown them; /auto and backups read them from the context)
+            latest = getattr(bot, "last_metrics", None)
+            if isinstance(latest, dict):
+                self.context.last_message_metrics = dict(latest)
 
             # Combine stash messages with bot response
             result_parts = []
