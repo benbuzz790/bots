@@ -40,6 +40,8 @@ from bots.foundation.base import (
     Engines,
     Mailbox,
     ToolHandler,
+    _metrics_bot_id,
+    bot_step,
 )
 
 # Import OpenTelemetry tracing
@@ -404,12 +406,15 @@ class AnthropicMailbox(Mailbox):
                 tools[-1]["cache_control"] = {"type": "ephemeral"}
 
             cc = CacheController()
+            with bot_step(bot, "build_messages"):
+                messages = cc.manage_cache_controls(conversation._build_messages())
             # Build the create dictionary
             create_dict: Dict[str, Any] = {
                 "model": bot.model_engine.value,
                 "max_tokens": bot.max_tokens,
-                "messages": cc.manage_cache_controls(conversation._build_messages()),
+                "messages": messages,
             }
+            bot_id = _metrics_bot_id(bot)
 
             if bot.model_engine.supports_temperature and _sdk_accepts_temperature():
                 create_dict["temperature"] = bot.temperature
@@ -461,6 +466,7 @@ class AnthropicMailbox(Mailbox):
                                 provider="anthropic",
                                 model=bot.model_engine.value,
                                 cached_tokens=cache_creation_tokens + cache_read_tokens,
+                                bot_id=bot_id,
                             )
                             # Calculate and record cost with separate cache token types
                             cost = calculate_cost(
@@ -471,7 +477,7 @@ class AnthropicMailbox(Mailbox):
                                 cache_creation_tokens=cache_creation_tokens,
                                 cache_read_tokens=cache_read_tokens,
                             )
-                            metrics.record_cost(cost, provider="anthropic", model=bot.model_engine.value)
+                            metrics.record_cost(cost, provider="anthropic", model=bot.model_engine.value, bot_id=bot_id)
                         except Exception as e:
                             logger.warning(f"Failed to record metrics: {e}")
 
@@ -483,7 +489,8 @@ class AnthropicMailbox(Mailbox):
                                 duration=api_duration,
                                 provider="anthropic",
                                 model=bot.model_engine.value,
-                                status="success",  # noqa: E501
+                                status="success",
+                                bot_id=bot_id,
                             )
                         except Exception as e:
                             logger.warning(f"Failed to record API metrics: {e}")
@@ -498,8 +505,8 @@ class AnthropicMailbox(Mailbox):
                     if METRICS_AVAILABLE:
                         try:
                             metrics.record_error(
-                                error_type="APITimeoutError", provider="anthropic", operation="api_call"
-                            )  # noqa: E501
+                                error_type="APITimeoutError", provider="anthropic", operation="api_call", bot_id=bot_id
+                            )
                         except Exception:
                             pass
 

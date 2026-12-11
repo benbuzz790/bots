@@ -617,7 +617,7 @@ def _convert_string_to_type(value, type_hint):
             return None
         if len(non_none) == 1:
             return _convert_string_to_type(value, non_none[0])
-        return value
+        return _convert_to_union_member(value, non_none)
 
     # Parameterised generics (List[str], dict[str, int], ...): check against the origin type
     if origin is not None:
@@ -663,6 +663,58 @@ def _convert_string_to_type(value, type_hint):
             return type_hint(value)
         except (ValueError, TypeError):
             return value
+
+
+def _convert_to_union_member(value, members):
+    """Convert a value for a union of several types, e.g. `int | float` or `int | str`.
+
+    A value that already is one of the member types is returned unchanged, except that a
+    string is first tried against the more specific members: bool (only the words "true"
+    and "false"), then int, then float, then the remaining members in the order they are
+    written. str comes last, so "5" for `int | str` becomes 5 and "five" stays a string.
+    If no member accepts the value it is returned unchanged.
+    """
+
+    def runtime_type(member):
+        return typing.get_origin(member) or member
+
+    def is_instance(candidate, member):
+        try:
+            return isinstance(candidate, runtime_type(member))
+        except TypeError:
+            return False
+
+    if not isinstance(value, str):
+        if any(is_instance(value, m) for m in members):
+            return value
+        for member in members:
+            try:
+                converted = _convert_string_to_type(value, member)
+            except (ValueError, TypeError, SyntaxError):
+                continue
+            if is_instance(converted, member):
+                return converted
+        return value
+
+    priority = {bool: 0, int: 1, float: 2}
+    ordered = sorted((m for m in members if m is not str), key=lambda m: priority.get(runtime_type(m), 3))
+    for member in ordered:
+        candidate = value
+        if member is bool:
+            word = value.strip().lower()
+            if word not in ("true", "false"):
+                continue
+            # Pass the bare word: the converter does not strip, and bool(" false ") is True.
+            candidate = word
+        try:
+            converted = _convert_string_to_type(candidate, member)
+        except (ValueError, TypeError, SyntaxError):
+            continue
+        # A plain str back means the member did not convert the value. A str subclass
+        # (e.g. a member of `class Mode(str, Enum)`) is a real conversion.
+        if is_instance(converted, member) and type(converted) is not str:
+            return converted
+    return value
 
 
 def _parse_literal(value: str):

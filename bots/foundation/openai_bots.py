@@ -24,6 +24,8 @@ from bots.foundation.base import (
     Engines,
     Mailbox,
     ToolHandler,
+    _metrics_bot_id,
+    bot_step,
 )
 
 # Import tracing utilities
@@ -62,6 +64,22 @@ import logging
 import time
 
 logger = logging.getLogger(__name__)
+
+
+def _cached_prompt_tokens(usage: Any) -> int:
+    """Tokens of the prompt that were read from OpenAI's prompt cache.
+
+    The API reports them as ``usage.prompt_tokens_details.cached_tokens``; they are part of
+    ``usage.prompt_tokens``. Returns 0 when the field is absent (older models and SDKs).
+    """
+    details = getattr(usage, "prompt_tokens_details", None)
+    if isinstance(details, dict):
+        cached = details.get("cached_tokens")
+    else:
+        cached = getattr(details, "cached_tokens", None)
+    if not isinstance(cached, int) or isinstance(cached, bool) or cached < 0:
+        return 0
+    return min(cached, getattr(usage, "prompt_tokens", cached) or 0)
 
 
 class OpenAINode(ConversationNode):
@@ -366,7 +384,9 @@ class OpenAIMailbox(Mailbox):
     def _send_message_impl(self, bot: Bot, span=None) -> Dict[str, Any]:
         """Implementation of send_message with optional span."""
         system_message = bot.system_message
-        messages = bot.conversation._build_messages()
+        with bot_step(bot, "build_messages"):
+            messages = bot.conversation._build_messages()
+        bot_id = _metrics_bot_id(bot)
 
         if span:
             span.set_attribute("message_count", len(messages))
@@ -416,19 +436,29 @@ class OpenAIMailbox(Mailbox):
             # Calculate and record cost and metrics
             if METRICS_AVAILABLE and hasattr(response, "usage") and response.usage:
                 try:
-                    # Record token usage
+                    # prompt_tokens includes the tokens read from the prompt cache, which are
+                    # billed at a discount. Record and price the two parts separately, as the
+                    # Anthropic bot does (input = uncached part, cached on top).
+                    cached_tokens = _cached_prompt_tokens(response.usage)
+                    uncached_tokens = max(0, response.usage.prompt_tokens - cached_tokens)
                     metrics.record_tokens(
-                        response.usage.prompt_tokens, response.usage.completion_tokens, provider="openai", model=model_name
+                        uncached_tokens,
+                        response.usage.completion_tokens,
+                        provider="openai",
+                        model=model_name,
+                        cached_tokens=cached_tokens,
+                        bot_id=bot_id,
                     )
 
                     # Calculate and record cost
                     cost = calculate_cost(
                         provider="openai",
                         model=model_name,
-                        input_tokens=response.usage.prompt_tokens,
+                        input_tokens=uncached_tokens,
                         output_tokens=response.usage.completion_tokens,
+                        cache_read_tokens=cached_tokens,
                     )
-                    metrics.record_cost(cost, provider="openai", model=model_name)
+                    metrics.record_cost(cost, provider="openai", model=model_name, bot_id=bot_id)
                 except Exception as e:
                     logger.warning(f"Failed to record metrics: {e}")
 
@@ -436,7 +466,9 @@ class OpenAIMailbox(Mailbox):
             if METRICS_AVAILABLE:
                 try:
                     api_duration = time.time() - api_start_time
-                    metrics.record_api_call(duration=api_duration, provider="openai", model=model_name, status="success")
+                    metrics.record_api_call(
+                        duration=api_duration, provider="openai", model=model_name, status="success", bot_id=bot_id
+                    )
                 except Exception as e:
                     logger.warning(f"Failed to record API metrics: {e}")
 
@@ -446,14 +478,16 @@ class OpenAIMailbox(Mailbox):
             if METRICS_AVAILABLE:
                 try:
                     model_name = model.value if hasattr(model, "value") else str(model)
-                    metrics.record_error(error_type=type(e).__name__, provider="openai", operation=model_name)
+                    metrics.record_error(error_type=type(e).__name__, provider="openai", operation="api_call", bot_id=bot_id)
 
                     # Record failed API call with duration
                     try:
                         duration = time.time() - api_start_time
                     except Exception:
                         duration = 0
-                    metrics.record_api_call(provider="openai", model=model_name, status="error", duration=duration)
+                    metrics.record_api_call(
+                        provider="openai", model=model_name, status="error", duration=duration, bot_id=bot_id
+                    )
                 except Exception as metric_error:
                     logger.warning(f"Failed to record error metrics: {metric_error}")
 
@@ -492,17 +526,20 @@ class OpenAIMailbox(Mailbox):
             # Re-extract every round: the handler is cleared after each one.
             bot.tool_handler.extract_requests(response)
             bot.conversation = bot.conversation._add_reply(role="assistant", content=message.content or "~")
-            bot.conversation._add_tool_calls(calls=bot.tool_handler.requests)
+            # Results belong on the node that holds these calls, also if a tool moves the cursor.
+            calling_node = bot.conversation
             try:
+                calling_node._add_tool_calls(calls=bot.tool_handler.requests)
                 results = bot.tool_handler.exec_requests()
+                # Still inside the guard: Ctrl+C after the tools finished but before the results
+                # are stored is handled below, so every tool call keeps a result.
+                bot.conversation._add_tool_results(results=results)
             except KeyboardInterrupt:
-                # exec_requests filled in results (finished tools plus cancellations); store them
-                # so every tool call keeps a result, then let Ctrl+C through.
-                bot.conversation._add_tool_results(results=bot.tool_handler.results)
+                bot.tool_handler.store_interrupted_results(calling_node)
                 raise
-            bot.conversation._add_tool_results(results=results)
             bot.tool_handler.clear()
-            response = bot.mailbox.send_message(bot)
+            # Through the bot, so on_api_call_start/on_api_call_error also fire for follow-up calls.
+            response = bot._call_api()
             message = response.choices[0].message
             rounds += 1
         return (message.content or "~", message.role, {})

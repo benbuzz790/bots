@@ -303,17 +303,34 @@ class TestExporterConfiguration(unittest.TestCase):
 
     @pytest.mark.api
     def test_multiple_setup_calls_are_noop(self):
-        """Test that multiple setup_tracing calls are no-ops."""
+        """A setup_tracing() call with no arguments after setup changes nothing.
+
+        A call with a config always applies it (see test_setup_with_config_replaces_setup).
+        """
         config = ObservabilityConfig(tracing_enabled=True, exporter_type="console", service_name="test-multiple")
 
         tracing.setup_tracing(config)
         first_provider = tracing._tracer_provider
 
-        # Second call should be no-op
-        tracing.setup_tracing(config)
+        # A later call with no arguments is a no-op
+        tracing.setup_tracing()
         second_provider = tracing._tracer_provider
 
         self.assertIs(first_provider, second_provider)
+
+    @pytest.mark.api
+    def test_setup_with_config_replaces_setup(self):
+        """setup_tracing(config) applies the config even after an earlier setup."""
+        first = ObservabilityConfig(tracing_enabled=True, exporter_type="console", service_name="test-first")
+        second = ObservabilityConfig(tracing_enabled=True, exporter_type="none", service_name="test-second")
+
+        tracing.setup_tracing(first)
+        first_provider = tracing._tracer_provider
+
+        tracing.setup_tracing(second)
+
+        self.assertIsNot(tracing._tracer_provider, first_provider)
+        self.assertEqual(tracing._tracer_provider.resource.attributes.get("service.name"), "test-second")
 
     @pytest.mark.api
     def test_exporter_type_normalization(self):

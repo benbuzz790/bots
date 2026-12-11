@@ -19,12 +19,15 @@ class ObservabilityConfig:
 
     Attributes:
         tracing_enabled: Whether tracing is enabled (default: True)
-        exporter_type: Type of exporter to use ('console', 'otlp', 'jaeger', 'none')
+        exporter_type: Type of exporter to use ('console', 'otlp', 'none'). Other values
+            are kept as given; setup_tracing() warns about them and exports nothing.
         otlp_endpoint: Endpoint for OTLP exporter (if using OTLP)
         service_name: Service name for traces (default: 'bots')
         metrics_enabled: Whether metrics collection is enabled (default: follows tracing_enabled)
-        metrics_exporter_type: Type of metrics exporter ('console', 'otlp', 'prometheus', 'none')
-        jaeger_endpoint: Endpoint for Jaeger exporter (if using Jaeger)
+        metrics_exporter_type: Type of metrics exporter ('console', 'otlp', 'none'). Other
+            values are kept as given; setup_metrics() warns about them and exports nothing.
+        jaeger_endpoint: Read from OTEL_EXPORTER_JAEGER_ENDPOINT but unused: there is no
+            built-in Jaeger exporter (send OTLP to Jaeger instead).
     """
 
     tracing_enabled: bool = True
@@ -41,12 +44,14 @@ def load_config_from_env() -> ObservabilityConfig:
 
     Environment variables:
         OTEL_SDK_DISABLED: If 'true', disables all OpenTelemetry (standard OTel var)
-        BOTS_OTEL_EXPORTER: Exporter type ('console', 'otlp', 'jaeger', 'none')
+        BOTS_OTEL_EXPORTER: Exporter type ('console', 'otlp', 'none')
         OTEL_EXPORTER_OTLP_ENDPOINT: OTLP endpoint (standard OTel var)
         OTEL_SERVICE_NAME: Service name (standard OTel var)
         BOTS_OTEL_METRICS_ENABLED: If set, explicitly enable/disable metrics (overrides default)
-        BOTS_OTEL_METRICS_EXPORTER: Metrics exporter type ('console', 'otlp', 'prometheus', 'none')
-        OTEL_EXPORTER_JAEGER_ENDPOINT: Jaeger endpoint (if using Jaeger)
+        BOTS_OTEL_METRICS_EXPORTER: Metrics exporter type ('console', 'otlp', 'none')
+        OTEL_EXPORTER_JAEGER_ENDPOINT: Stored in the config but unused (no Jaeger exporter)
+        BOTS_ENABLE_TRACING: Not part of this config. If 'false', bots created without
+            enable_tracing are untraced (see tracing.get_default_tracing_preference)
 
     Returns:
         ObservabilityConfig: Configuration object

@@ -29,7 +29,7 @@ def title_not_empty(title: str, content: str) -> tuple[bool, str]:
     return True, ""
 ```
 
-- A contract gets the arguments after `@toolify` has converted them to the hinted types. Conversion is not always possible. For a parameter hinted with several types, such as `int | float`, the string `"5"` stays a string. A contract that assumes a number then raises, and the tool does not run. Check the type in the contract, or hint the parameter with one type.
+- A contract gets the arguments after `@toolify` has converted them to the hinted types. For a parameter hinted with several types, such as `int | str`, a string is tried against the members in this order: bool (only the words `"true"` and `"false"`, in any case and with surrounding spaces ignored), int, float, the other members, and str last. So `"5"` becomes `5`, `" false "` becomes `False`, and `"five"` stays a string. A member of a `str`-based `Enum` counts as a conversion: for `Mode | int`, `"read"` becomes `Mode.READ`. If no member accepts the value, it stays a string. A contract that assumes a number then raises, and the tool does not run. Check the type in the contract when a union includes `str`.
 - A contract can read state. It must not change state.
 - A contract can raise an exception. That also stops the tool.
 

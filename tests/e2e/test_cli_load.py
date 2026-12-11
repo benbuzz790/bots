@@ -196,7 +196,7 @@ class TestCLILoad:
         assert new_bot.conversation == reply2
         # Result is now a dict
         assert isinstance(result, dict)
-        assert "Conversation restored to most recent message" in result["message"]
+        assert "Conversation resumed at the node where it was saved" in result["message"]
 
     @patch("os.path.exists")
     @patch("bots.foundation.base.Bot.load")

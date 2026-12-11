@@ -10,7 +10,7 @@ Install the latest version straight from the repository:
 pip install git+https://github.com/benbuzz790/bots.git
 ```
 
-If you plan to work on the library itself, clone it and install it in editable mode with the development requirements. `requirements-dev.txt` pins the formatter versions CI uses (black 26.12.0, isort 9.0.2), so install from it rather than relying on the `[dev]` extra alone:
+If you plan to work on the library itself, clone it and install it in editable mode with the development requirements. `requirements-dev.txt` and the `[dev]` extra list the same packages, including the formatter versions CI uses (black 26.12.0, isort 9.0.2), so `pip install -e .[dev]` works as well:
 
 ```bash
 git clone https://github.com/benbuzz790/bots.git
@@ -37,7 +37,7 @@ $env:ANTHROPIC_API_KEY="your-key-here"
 
 Use `OPENAI_API_KEY` for OpenAI and `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) for Gemini, instead of or in addition to the Anthropic key.
 
-`bots.AnthropicBot()` uses the latest Claude Sonnet by default. It asks the Anthropic API which model that is, so creating a bot needs the key and a network connection. Pass `model_engine=bots.Engines.CLAUDE46_SONNET` (or any other specific model) to skip the lookup. The other providers are `bots.ChatGPT_Bot`, which defaults to `gpt-4.1`, and `GeminiBot` from `bots.foundation.gemini_bots`.
+`bots.AnthropicBot()` uses the latest Claude Sonnet by default. It asks the Anthropic API which model that is, so creating a bot needs the key and a network connection. Pass `model_engine=bots.Engines.CLAUDE46_SONNET` (or any other specific model) to skip the lookup. The other providers are `bots.ChatGPT_Bot`, which defaults to `gpt-4.1`, and `bots.GeminiBot`, which defaults to Gemini 2.5 Flash.
 
 ## Level 1: a bot and a tool
 
@@ -102,11 +102,11 @@ expert.respond("Write thorough tests for the main module.")
 
 This turns context into something you build once and reuse. The expensive part, teaching the bot about your project, happens a single time.
 
-Tools are saved as source code together with the module-level values they use. If a tool function reads a module-level list or dict whose contents cannot be stored (a list of locks or open connections, for example), `save` raises a `ValueError` that names the global, rather than writing a file whose tool would fail after loading. Build such objects inside the function instead.
+Tools are saved as source code together with the module-level values they use. If a tool function reads a module-level value that cannot be stored (a lock or an open connection, for example), `save` raises a `ValueError` that names the global, rather than writing a file whose tool would fail after loading. Build such objects inside the function instead. A value that cannot be stored and that no tool reads is left out of the file.
 
 ## Level 3: functional prompts
 
-A single `respond` is one turn. When a task needs many turns in a known shape, functional prompts supply the shape. They live in `bots.flows.functional_prompts`, and they all take a bot and return the responses and the conversation nodes they produced.
+A single `respond` is one turn. When a task needs many turns in a known shape, functional prompts supply the shape. They live in `bots.flows.functional_prompts`. Each one takes a bot and returns the responses and the conversation nodes that hold them; `recombine` and `tree_of_thought` return a single response and node.
 
 ```python
 import bots

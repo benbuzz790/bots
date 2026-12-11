@@ -65,7 +65,7 @@ response = bot.respond("Hello!")
 
 All callback implementations inherit from `BotCallbacks`, a base class that defines 12 callback methods. **All methods are optional** - the defaults do nothing, so you only implement the ones you care about.
 
-The framework calls seven of the twelve methods. It never calls `on_api_call_start`, `on_api_call_error` or the three `on_step_*` methods; they exist for your own code to call. See [Callback Lifecycle](#callback-lifecycle).
+The framework calls all twelve methods. See [Callback Lifecycle](#callback-lifecycle).
 
 ```python
 from bots.observability.callbacks import BotCallbacks
@@ -89,7 +89,7 @@ class BotCallbacks(ABC):
 
     # API call lifecycle
     def on_api_call_start(self, metadata: Optional[Dict[str, Any]] = None) -> None:
-        """Not called by the framework."""
+        """Called before each request to the model."""
         pass
 
     def on_api_call_complete(self, metadata: Optional[Dict[str, Any]] = None) -> None:
@@ -97,7 +97,7 @@ class BotCallbacks(ABC):
         pass
 
     def on_api_call_error(self, error: Exception, metadata: Optional[Dict[str, Any]] = None) -> None:
-        """Not called by the framework."""
+        """Called when a request to the model raises an exception."""
         pass
 
     # Tool execution lifecycle
@@ -115,33 +115,65 @@ class BotCallbacks(ABC):
 
     # Processing step lifecycle
     def on_step_start(self, step_name: str, metadata: Optional[Dict[str, Any]] = None) -> None:
-        """Not called by the framework."""
+        """Called when a step starts: "build_messages", "process_response" or "execute_tools"."""
         pass
 
     def on_step_complete(self, step_name: str, metadata: Optional[Dict[str, Any]] = None) -> None:
-        """Not called by the framework."""
+        """Called when a step finishes."""
         pass
 
     def on_step_error(self, step_name: str, error: Exception, metadata: Optional[Dict[str, Any]] = None) -> None:
-        """Not called by the framework."""
+        """Called when a step raises an exception."""
         pass
 ```
 
 ### Callback Lifecycle
 
-One `bot.respond()` call invokes the callbacks in this order:
+For `AnthropicBot`, one `bot.respond()` call invokes the callbacks in this order:
 
 ```
-1. on_respond_start(prompt)
-2. on_api_call_complete()                 # the model has replied; tools have not run yet
-3. on_tool_start(tool_name)               # for each tool call in the reply
-4. on_tool_complete(tool_name, result)    # or on_tool_error(tool_name, error)
-5. on_respond_complete(response)          # or on_respond_error(error)
+1.  on_respond_start(prompt)
+2.  on_api_call_start()                    # before the request
+3.  on_step_start("build_messages")        # the conversation becomes provider messages
+    on_step_complete("build_messages")
+                                           # the request runs; on_api_call_error(error) if it raises
+4.  on_step_start("process_response")      # the reply is read
+    on_step_complete("process_response")
+5.  on_api_call_complete()                 # the model has replied; tools have not run yet
+6.  on_step_start("execute_tools")         # only if the reply has tool calls
+7.  on_tool_start(tool_name)               # for each tool call in the reply
+8.  on_tool_complete(tool_name, result)    # or on_tool_error(tool_name, error)
+9.  on_step_complete("execute_tools")
+10. on_respond_complete(response)          # or on_respond_error(error)
 ```
 
-`respond()` makes one API call and runs the tools that the reply asks for. It does not send the tool results back; the next `respond()` call does. Flows such as `fp.chain` or `fp.prompt_while` call `respond()` repeatedly, so the sequence repeats for each call.
+A step that raises an exception reports `on_step_error(step_name, error)` instead of `on_step_complete`.
 
-API errors are reported through `on_respond_error`. There is no separate API-call error callback.
+For `AnthropicBot`, `respond()` makes one API call and runs the tools that the reply asks for. It does not send the tool results back; the next `respond()` call does. Flows such as `fp.chain` or `fp.prompt_while` call `respond()` repeatedly, so the sequence repeats for each call.
+
+An API error is reported twice: first through `on_api_call_error`, then through `on_respond_error` when `respond()` fails.
+
+#### `ChatGPT_Bot` and `GeminiBot`
+
+These bots send tool results back themselves, so one `respond()` can make several requests. The order differs from the list above:
+
+```
+1.  on_respond_start(prompt)
+2.  on_api_call_start()                    # first request
+3.  on_step_start("build_messages") / on_step_complete("build_messages")
+4.  on_step_start("process_response")      # tool rounds run inside this step
+      on_tool_start(tool_name)             # for each tool call in this round
+      on_tool_complete(tool_name, result)  # or on_tool_error(tool_name, error)
+      on_api_call_start()                  # follow-up request with the tool results
+      ...                                  # repeats until a reply has no tool calls
+    on_step_complete("process_response")
+5.  on_api_call_complete()                 # once, after the final reply
+6.  on_respond_complete(response)          # or on_respond_error(error)
+```
+
+- Each request reports `on_api_call_start`, and `on_api_call_error` if it fails.
+- `on_api_call_complete` fires once per `respond()`, not once per request.
+- Tool rounds report no `execute_tools` step. That step appears only if the bot stops at its tool-round limit, which leaves the last reply's tool calls for `respond()` to run.
 
 ### Metadata Dictionary
 
@@ -152,32 +184,33 @@ Each callback receives a `metadata` dictionary:
 | `on_respond_start` | `bot_name`, `model` (model ID string) |
 | `on_respond_complete` | `bot_name` |
 | `on_respond_error` | `bot_name`, `prompt` |
+| `on_api_call_start` | `bot_name`, `provider`, `model` |
+| `on_api_call_error` | `bot_name`, `provider`, `model` |
 | `on_api_call_complete` | `bot_response` (the reply text), `tool_count` (number of tool calls in the reply) |
+| `on_step_start` | `tool_count` for `execute_tools`; empty for the other steps |
+| `on_step_complete` | `duration` (seconds), plus the keys from `on_step_start` |
+| `on_step_error` | `duration` (seconds), plus the keys from `on_step_start` |
 | `on_tool_start` | `request` (the provider's tool-call block), `tool_args` (the arguments as a dict) |
 | `on_tool_complete` | `duration` (seconds) |
 | `on_tool_error` | `duration` (seconds) |
 
-The metadata does **not** contain token counts or cost. To read those, use `bots.observability.metrics`:
+Token counts and cost are in the `on_api_call_complete` metadata, under `metrics`:
 
 ```python
-from bots.observability import metrics
-
-last = metrics.get_and_clear_last_metrics()
-# {'input_tokens': ..., 'output_tokens': ..., 'cached_tokens': ..., 'cost': ..., 'duration': ...}
+def on_api_call_complete(self, metadata=None):
+    usage = (metadata or {}).get('metrics', {})
+    # {'input_tokens': ..., 'output_tokens': ..., 'cached_tokens': ..., 'cost': ..., 'duration': ...}
 ```
 
-The metrics for an API call are recorded before `on_api_call_complete` runs, so a callback can read them there. `get_and_clear_last_metrics()` resets the values, and the values are shared by all bots in the process.
+These are the numbers of the API call that just finished, for this bot only. The same dict is available as `bot.last_metrics`. Use them in callbacks: they stay correct when several bots run at the same time.
 
-That one shared slot limits every example in this guide that calls `get_and_clear_last_metrics()`:
+For `ChatGPT_Bot` and `GeminiBot`, `metrics` covers only the final request of a `respond()`. The earlier requests in a tool exchange are not in it, so a cost total built from `on_api_call_complete` is too low. For complete accounting, use the session totals (`metrics.get_total_cost(since_timestamp)`, `metrics.get_total_tokens(since_timestamp)`) or the per-bot totals (`metrics.get_bot_cost(bot_id)`, `metrics.get_bot_tokens(bot_id)`); see [Per-Bot Tracking](../observability_per_bot_tracking.md).
 
-- **One consumer only.** The read clears the slot. If a callback reads it, a later reader gets zeros. The CLI is such a reader: with one of these callbacks attached, the CLI's own metrics display has nothing to show.
-- **One bot at a time.** With bots running concurrently, another bot can record between this bot's API call and its callback. The callback then reports the other bot's tokens and cost, or zeros if another callback has already cleared the slot.
-
-Use these examples for a single bot with a single consumer. Reliable figures per call for concurrent bots need a recording path of their own, which the framework does not have yet. See [COST_TRACKING.md](COST_TRACKING.md) and [Per-Bot Tracking](../observability_per_bot_tracking.md).
+`metrics.get_and_clear_last_metrics()` also returns the last recorded values, but from one slot shared by every bot in the process, and reading clears it. With concurrent bots it can return another bot's numbers. Use it only where a single bot runs. See [COST_TRACKING.md](COST_TRACKING.md) and [Per-Bot Tracking](../observability_per_bot_tracking.md).
 
 ### Errors in Callbacks
 
-An exception raised inside a callback does not stop the bot. Exceptions from the respond and API-call callbacks are logged as warnings; exceptions from the tool callbacks are ignored silently. `KeyboardInterrupt` is the exception to this: it passes through, and the bot still stores a result for every pending tool call before it re-raises.
+An exception raised inside a callback does not stop the bot. Exceptions from the respond, API-call and step callbacks are logged as warnings; exceptions from the tool callbacks are ignored silently. `KeyboardInterrupt` is the exception to this: it passes through, and the bot still stores a result for every pending tool call before it re-raises.
 
 ### Callbacks and Saved Bots
 
@@ -185,7 +218,7 @@ Callbacks are not written to `.bot` files. A loaded bot has `callbacks=None`; as
 
 Copies made with `bot * n` or `copy.deepcopy(bot)` share the original bot's callbacks object.
 
-The parallel branch flows (`fp.par_branch`, `fp.par_branch_while`) run each branch on a bot that they load from a temporary save file. Those branch bots have no callbacks, so **callbacks are not called inside parallel branches**. `fp.par_dispatch` is different: it passes your original bots to the function you give it, so their callbacks run. The sequential flows (`fp.branch`, `fp.chain`, `fp.prompt_while`, ...) use the bot itself, and callbacks work there.
+The parallel flows (`fp.par_branch`, `fp.par_branch_while`, `fp.broadcast_to_leaves`, `fp.broadcast_fp`) run each branch on a copy of the bot that they load from a temporary save file. Each copy gets the original bot's callbacks object (and its `bot_id`), so callbacks are called inside parallel branches. The branches run in threads: **one callbacks object receives calls from several threads at the same time**, and the events of different branches interleave. A callback class that keeps state must be thread-safe. `fp.par_dispatch` runs on the bots you pass it, each with its own callbacks.
 
 ---
 
@@ -257,10 +290,9 @@ response = bot.respond("Hello!")
 **Events recorded in normal operation:**
 
 - `respond.start` / `respond.complete`
-- `api_call.complete`
+- `api_call.start` / `api_call.complete` / `api_call.error`
+- `step.{name}.start` / `step.{name}.complete` / `step.{name}.error`, where the name is `build_messages`, `process_response` or `execute_tools`
 - `tool.start` / `tool.complete` / `tool.error`
-
-The class also handles `api_call.start`, `api_call.error` and `step.{name}.start` / `.complete` / `.error`, but only if your own code calls those callbacks.
 
 **Attributes:**
 
@@ -301,7 +333,6 @@ bot = AnthropicBot(callbacks=LoggingCallbacks())
 Track metrics and send to external system:
 
 ```python
-from bots.observability import metrics
 from bots.observability.callbacks import BotCallbacks
 import time
 import requests
@@ -329,9 +360,8 @@ class MetricsCallbacks(BotCallbacks):
         })
 
     def on_api_call_complete(self, metadata=None):
-        # Cost and tokens come from the metrics module, not from metadata.
-        # Single bot, single consumer only: see "The metadata" section above.
-        last = metrics.get_and_clear_last_metrics()
+        # Cost and tokens of this call, for this bot only
+        last = (metadata or {}).get('metrics', {'cost': 0.0, 'input_tokens': 0, 'output_tokens': 0})
         requests.post(self.metrics_endpoint, json={
             'event': 'api_cost',
             'cost_usd': last['cost'],
@@ -460,7 +490,7 @@ responses, nodes = fp.chain(bot, [
 
 ### 3. Parallel Operations
 
-Callbacks are **not** called inside the parallel branch flows. `par_branch` and `par_branch_while` run each branch on a bot loaded from a temporary save file, and saved bots carry no callbacks. (`par_dispatch` uses the bots you pass in, so their callbacks do run.)
+Callbacks are called inside the parallel flows. `par_branch` and `par_branch_while` run each branch on a copy of the bot, and each copy reports to the original bot's callbacks object:
 
 ```python
 from bots import AnthropicBot
@@ -469,7 +499,7 @@ from bots.observability.callbacks import ProgressCallbacks
 
 bot = AnthropicBot(callbacks=ProgressCallbacks(verbose=True))
 
-# No progress output from the three branches
+# Progress output from all three branches, interleaved
 analyses, nodes = fp.par_branch(bot, [
     "Security analysis",
     "Performance analysis",
@@ -477,7 +507,7 @@ analyses, nodes = fp.par_branch(bot, [
 ])
 ```
 
-If you need callbacks for each branch, use the sequential `fp.branch`. Metrics and tracing are still recorded for parallel branches.
+The branches run in threads, so their output interleaves and the callbacks object is called from several threads at once. If you need the output of each branch in order, use the sequential `fp.branch`.
 
 ### 4. Production Monitoring
 
@@ -485,7 +515,6 @@ Combine OpenTelemetry callbacks with custom metrics:
 
 ```python
 from bots import AnthropicBot
-from bots.observability import metrics
 from bots.observability.callbacks import OpenTelemetryCallbacks
 from bots.observability.callbacks import BotCallbacks
 import logging
@@ -506,8 +535,8 @@ class ProductionCallbacks(BotCallbacks):
             self._send_alert("High error rate detected")
 
     def on_api_call_complete(self, metadata=None):
-        # Monitor costs (read from the metrics module; metadata has no cost)
-        cost = metrics.get_and_clear_last_metrics()['cost']
+        # Monitor costs: the cost of this call, for this bot only
+        cost = (metadata or {}).get('metrics', {}).get('cost', 0.0)
         if cost > 1.0:
             self.logger.warning(f"High cost API call: ${cost:.2f}")
 
@@ -619,10 +648,9 @@ def test_logging_callbacks(capsys):
 
 ### Example 1: Cost Tracking Callback
 
-Track and alert on API costs:
+Track and alert on API costs. With `ChatGPT_Bot` or `GeminiBot`, this misses the earlier requests of a tool exchange (see [Metadata Dictionary](#metadata-dictionary)); use the session or per-bot totals for exact figures.
 
 ```python
-from bots.observability import metrics
 from bots.observability.callbacks import BotCallbacks
 
 class CostTrackingCallbacks(BotCallbacks):
@@ -634,8 +662,8 @@ class CostTrackingCallbacks(BotCallbacks):
         self.total_cost = 0.0
 
     def on_api_call_complete(self, metadata=None):
-        # The cost of the call that just finished (metadata has no cost)
-        cost = metrics.get_and_clear_last_metrics()['cost']
+        # The cost of the call that just finished, for this bot only
+        cost = (metadata or {}).get('metrics', {}).get('cost', 0.0)
         self.daily_cost += cost
         self.total_cost += cost
 
@@ -685,9 +713,11 @@ class PerformanceCallbacks(BotCallbacks):
         if duration > 10.0:
             print(f"⚠️  Slow response: {duration:.2f}s")
 
+    def on_api_call_start(self, metadata=None):
+        self.start_times['api'] = time.time()
+
     def on_api_call_complete(self, metadata=None):
-        # on_api_call_start is never called, so time the call from on_respond_start
-        duration = time.time() - self.start_times['respond']
+        duration = time.time() - self.start_times['api']
         self.metrics['api_times'].append(duration)
 
     def on_tool_start(self, tool_name, metadata=None):
@@ -732,7 +762,6 @@ print(f"Slowest tool: {summary['slowest_tool'][0]} ({summary['slowest_tool'][1]:
 Create detailed audit logs for compliance:
 
 ```python
-from bots.observability import metrics
 from bots.observability.callbacks import BotCallbacks
 import json
 import datetime
@@ -775,12 +804,12 @@ class AuditCallbacks(BotCallbacks):
         })
 
     def on_api_call_complete(self, metadata=None):
-        last = metrics.get_and_clear_last_metrics()
+        last = (metadata or {}).get('metrics', {})
         self._write_audit('api_call', {
             'tool_count': metadata.get('tool_count') if metadata else None,
-            'input_tokens': last['input_tokens'],
-            'output_tokens': last['output_tokens'],
-            'cost_usd': last['cost']
+            'input_tokens': last.get('input_tokens', 0),
+            'output_tokens': last.get('output_tokens', 0),
+            'cost_usd': last.get('cost', 0)
         })
 
 # Use it
@@ -794,7 +823,7 @@ bot = AnthropicBot(callbacks=callbacks)
 
 The callback system provides a powerful, flexible way to monitor and respond to bot operations:
 
-- **12 callback methods**, seven of which the framework calls (respond, API-call complete, and tool events)
+- **12 callback methods**, all called by the framework (respond, API-call, step and tool events)
 - **All methods optional** - implement only what you need
 - **Built-in implementations** for common use cases (progress, OpenTelemetry)
 - **Easy to extend** with custom callbacks

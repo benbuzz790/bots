@@ -52,7 +52,7 @@ The check is `_defined_in(obj, namespace, name, source)`:
 - If the module source has a top-level `def` or `class` with that name, and the namespace still holds that object under that name, the object is local. This also covers a local function wrapped by an imported decorator that does not set `__wrapped__`.
 - Otherwise the object is local only if its `__globals__` is the module namespace (after `inspect.unwrap`), or, for objects without `__globals__`, if its `__module__` is the module's name.
 
-`_add_tools_from_module` (source-only modules) and `from_dict` (loading) use this check. `_add_tools_from_file` takes its names from the `def` statements in the file, so imported functions are normally not candidates there either. There is one exception. It collects nested definitions too, and then looks each name up in the module. If a file imports a function (`view`, say) and also has a method or nested function with the same name, the lookup finds the imported function and tags it with this file's context. A later `add_tool(view)` then uses that wrong context. Avoid giving a method the name of a function the file imports.
+`_add_tools_from_module` (source-only modules) and `from_dict` (loading) use this check. `_add_tools_from_file` takes its names from the top-level `def` statements in the file and applies the same check, so imported functions are not candidates there either. A nested `def` is ignored, also when it has the same name as an imported function.
 
 ## Adding Tools
 
@@ -70,7 +70,7 @@ The check is `_defined_in(obj, namespace, name, source)`:
 
 ### A file: `_add_tools_from_file(path)`
 
-The handler reads the file, executes it in a new module (with the file's directory on `sys.path` during execution), and adds each function that has a `def` in the file and a name that does not start with an underscore. A path that does not exist raises `FileNotFoundError`. Other failures raise `ModuleLoadError`. Catch both.
+The handler reads the file, executes it in a new module (with the file's directory on `sys.path` during execution), and adds each function that has a top-level `def` in the file and a name that does not start with an underscore. An `async def` is skipped: `exec_requests` calls tools without awaiting them, so an async tool would never run. A path that does not exist raises `FileNotFoundError`. Other failures raise `ModuleLoadError`. Catch both.
 
 ### A module: `_add_tools_from_module(module)`
 
@@ -97,8 +97,13 @@ Providers reject a conversation where a tool call has no result. So an interrupt
 - `exec_requests` stores each result by the index of its call as soon as the tool returns. On `KeyboardInterrupt` it keeps the stored results, adds a "Cancelled by user (Ctrl+C)" error result for every other call, puts the list in `self.results`, and raises the interrupt again.
 - Cancellation results are built from the call's identity only. The arguments are not parsed, so a call with malformed arguments still gets a result.
 - `Bot._cvsn_respond` attaches those results to the conversation node that holds the calls, then lets the interrupt continue to the caller. This also covers an interrupt before any tool starts (for example, in a callback): every call is then cancelled without running.
+- An interrupt can also arrive after the last tool returned but before the results are on the conversation. The handler keeps the per-index results in `_recorded` while it runs, and `ToolHandler.store_interrupted_results(node)` rebuilds the full list from it: finished tools keep their real results, and nothing is run twice. Each `exec_requests` run also registers its own requests and results, and recovery picks the run whose requests are the calls on `node`. So if a tool makes the bot respond again (a nested run on the same handler), an interrupt in the outer run still answers the outer calls. Storing is idempotent. All three providers store results inside the same guard, and `ToolHandler.exec_requests_for(node)` does both steps (run, then store on `node`) for code that wants them together.
 
-After an interrupt in that interval, the conversation is valid and the next `respond()` works. The protected interval is from the moment the calls are on the node until `exec_requests()` returns. An interrupt in the short gap after that, before the results are attached to the node, is not handled: the node can keep calls without results. The same is true when `respond` runs in a worker thread, as it does in the CLI after `/load`: the interrupt goes to the waiting thread, not to the tools.
+Tool spans (`tools.execute_all` and one span per tool) follow the owning bot: a bot created with `enable_tracing=False` creates none.
+
+An interrupt at any point from the moment the calls are on the node until their results are stored leaves a valid conversation, and the next `respond()` works.
+
+When `respond` runs in a worker thread, as it does in the CLI after `/load` or a restore from backup, the CLI raises the `KeyboardInterrupt` inside that worker (`bots/utils/interrupt_handler.py`), so the same cancellation results are recorded. Python delivers it at the worker's next bytecode instruction. A tool that is blocked in a long system call, such as waiting on a subprocess, sees the interrupt only when that call returns. Until then the CLI waits and says that the tool is still running.
 
 ## Saving, Loading and Copying
 
@@ -127,14 +132,14 @@ After an interrupt in that interval, the conversation is valid and the next `res
 | Module | Its name; it is imported again on load |
 | Callable with a name that starts with `_` (helper) | dill, with a hash. Helpers from dynamic modules are skipped: the source recreates them |
 | Other callable (imported function, decorator, class) | dill, with a hash |
-| Anything else | Not stored |
+| Anything else (`None`, `tuple`, `set`, `bytes`, class instances, ...) | dill, base64-encoded, with a SHA-256 hash (`__pickled_value__`) |
 
-If dill cannot store a `list` or `dict` either, the result depends on whether a tool uses it:
+One rule covers every value that goes to dill as a `__pickled_value__`. If dill cannot store it either (a lock, a generator or an open connection, for example), the result depends on whether a tool uses it:
 
 - If no function in the module reads the global, it is left out.
-- If a function in the module reads it, `save()` raises `ValueError` and names the global. The fix is to make the value JSON- or pickle-friendly, or to build it inside the tool.
+- If a function in the module reads it, `save()` raises `ValueError` and names the global. Only real global reads count (including reads in nested functions): an attribute with the same name, as in `DATA.items()` next to a global `items`, is not a read. The fix is to make the value JSON- or pickle-friendly, or to build it inside the tool.
 
-A failed dill of a callable prints a warning and the save continues.
+A failed dill of a callable prints a warning and the save continues: step 4 of the load recreates the functions that the source defines.
 
 ### Loading
 
@@ -158,7 +163,7 @@ A function with no retrievable source and no module context is saved by `_serial
 
 ### Copies
 
-Bots are copied in memory by `copy.deepcopy`, by `bot * n`, and by tools such as `branch_self`. A copy does not go through JSON, so `Bot.__deepcopy__` calls `to_dict(for_persistence=True, json_safe_globals=False)`: `list` and `dict` globals are kept as they are, including ones JSON cannot write, and the copied tools can still read them.
+Bots are copied in memory by `copy.deepcopy`, by `bot * n`, and by tools such as `branch_self`. A copy does not go through JSON, so `Bot.__deepcopy__` calls `to_dict(for_persistence=True, json_safe_globals=False)`: `list` and `dict` globals are kept as they are, including ones JSON cannot write, and the copied tools can still read them. The other non-JSON values are not carried over by the copy, and a copy never raises the `ValueError` above.
 
 `pickle` gets its state from `Bot._serialize_for_deepcopy`, through `Bot.__getstate__`. Normally that state holds the tool handler serialized with dill. Only if dill fails does it fall back to `to_dict(for_persistence=False)`, which leaves globals out completely.
 
@@ -183,6 +188,7 @@ class ModuleLoadError(ToolHandlerError): ...    # A file or module could not be 
 ### Related decorator behaviour
 
 - `@toolify` string conversion: for an `Optional[...]` parameter, the strings `"None"` and `"null"` become `None`, unless `str` is one of the allowed types. With `Optional[str]`, `"None"` stays a string.
+- `@toolify` with a union of several types (`int | float`, `Optional[int | str]`): a string argument is tried as `bool` (only `"true"` and `"false"`), then `int`, then `float`, then the other members in the order written, with `str` last. So `"5"` for `int | str` becomes `5`, and `"five"` stays a string. If no member accepts the value, it is passed on unchanged.
 - `@log_errors` writes to `error_log.txt` only when the function raises or returns a string that starts with `"Tool Failed:"`. Other output is not treated as a failure, even if it starts with `"Error:"`. The call's arguments are logged only with `@log_errors(log_arguments=True)`.
 - The editing tools (`python_edit`, `markdown_edit`, `patch_edit`) remove a leading byte-order mark when they read and write. They do not strip whitespace, so indentation and the final newline are kept.
 - `view` is different. It only reads. It does not remove a leading byte-order mark, and it removes trailing whitespace from each line it shows, so do not use its output to check trailing whitespace.
@@ -201,3 +207,7 @@ class ModuleLoadError(ToolHandlerError): ...    # A file or module could not be 
 | Step-by-step serialization trace | `tests/integration/test_save_load_debug.py` |
 | Context tags on imported functions | `tests/unit/test_review_tool_context.py` |
 | Ctrl+C results, decorated local tools, non-JSON globals | `tests/unit/test_review_round2_base.py` |
+| The save rule for non-JSON globals of every type | `tests/unit/test_followup_save_globals.py` |
+| Ctrl+C before results are stored, tool spans and `enable_tracing`, top-level names in files | `tests/unit/test_followup_batch3_tools.py` |
+| Ctrl+C in a worker thread, `@toolify` unions | `tests/unit/test_followup_cli2_fixes.py` |
+| Ctrl+C after a nested run, async functions in files, global reads for the save rule | `tests/unit/test_review273_base.py` |

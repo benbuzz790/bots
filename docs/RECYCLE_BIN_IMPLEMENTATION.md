@@ -35,7 +35,14 @@ Remove-Item file.txt   # Permanent
 - `test_recycle_bin_functionality`
 - `test_recycle_bin_vs_permanent_deletion`
 
-These tests are weak evidence. They print their findings and do not assert that a file reached the Recycle Bin, and the first one also uses `Remove-Item`, which deletes permanently. A pass shows that the commands ran, not that the safeguard works. To check it, delete a file with `rm` and look in the Recycle Bin.
+Neither test checks that a file reached the Recycle Bin.
+
+- `test_recycle_bin_functionality` asserts that `Remove-Item`, `rm`, `del` and `Remove-Item -Recurse` each remove their target.
+- `test_recycle_bin_vs_permanent_deletion` only prints its findings. It deletes with `Remove-Item`, which is permanent, and it asserts nothing.
+
+A pass shows that deletion works, not that the safeguard works. To check the safeguard, delete a file with `rm` and look in the Recycle Bin.
+
+Both tests are marked `api`, so the default non-API run skips them.
 
 ```powershell
 pytest tests/integration/test_powershell_tool/test_terminal_tools_production_cases.py -k recycle_bin -v -n0

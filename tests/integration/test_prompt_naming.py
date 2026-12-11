@@ -9,7 +9,8 @@ import time
 
 import pytest
 
-pytestmark = pytest.mark.integration
+# Calls the Anthropic API, so it carries the api marker as well.
+pytestmark = [pytest.mark.integration, pytest.mark.api]
 
 
 def test_prompt_naming():

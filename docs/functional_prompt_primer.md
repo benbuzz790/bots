@@ -17,11 +17,10 @@ bot = bots.AnthropicBot()
 
 Each functional prompt takes a bot as its first argument and returns the responses (strings) together with the conversation nodes those responses live at. Most return a tuple of two lists, one entry per prompt or turn. The nodes let you navigate or inspect the resulting tree afterward.
 
-There are three exceptions:
+There are two exceptions:
 
 - The patterns that produce a single answer (`single_prompt`, `tree_of_thought`, `recombine`) return one `(response, node)` pair.
 - `par_dispatch` takes a list of bots, not one bot, and returns a list with one `(response, node)` pair per bot.
-- `par_branch` and `par_branch_while` return, for each branch, the *parent* of the final response node (a prompt node), not the response node itself. The response is in that node's reply: use `node.replies[-1]` to reach it.
 
 ```python
 responses, nodes = fp.chain(bot, ["First step.", "Second step."])
@@ -110,7 +109,7 @@ responses, nodes = fp.par_branch_while(
 )
 ```
 
-The parallel variants make a copy of the bot per branch for thread safety, then attach each branch's replies back to the original tree. A branch that fails comes back as `None` in the results rather than taking down the whole call. They're fast, but running many at once can hit your provider's rate limits, so scale the width to your quota.
+The parallel variants make a copy of the bot per branch for thread safety, then attach each branch's replies back to the original tree. They return the same nodes as the serial versions: `par_branch` returns each branch's response node, and `par_branch_while` returns each branch's final response node. A branch that fails comes back as `None` in the results rather than taking down the whole call. They're fast, but running many at once can hit your provider's rate limits, so scale the width to your quota.
 
 ## prompt_for: prompts built from data
 
@@ -226,8 +225,10 @@ A stop condition is any function from a bot to a boolean. The library ships the 
 - `tool_used` — the inverse; stop as soon as a tool is used.
 - `said_DONE` and `said_READY` — stop when the bot's reply contains "DONE" or "READY" (capitals required). Useful when you want the bot to signal completion in words.
 - `error_in_response` — stop if the reply contains "error", "failed", "exception", "traceback", or "syntax".
-- `no_new_tools_used` — stop when a turn uses tools, but none that were in use the last time this condition was checked. The comparison is with the previous *check*, which is stored on the bot, not always with the previous turn: if you call `bot.respond` between two loops, the next check still compares against the old set.
-- `five_iterations` — stop on the fifth check. A simple cap on a loop. The count is kept per bot and resets only when it reaches five. If a loop ends early for another reason (an interrupt, for example) after two checks, the next loop on the same bot stops on its third check.
+- `no_new_tools_used` — stop when a turn uses tools, and every one of them was also used in the previous turn of the same loop. The first check in a loop only records the tools and never stops.
+- `five_iterations` — stop on the fifth check in a loop. A simple cap.
+
+The last two keep state on the bot between checks. Every loop clears that state before it starts: each `prompt_while`, each step of `chain_while`, and each branch of `branch_while` and `par_branch_while`. A loop that ended early does not shorten the next one.
 
 Writing your own is just writing a function. This one stops when the bot states a confidence level:
 
@@ -370,4 +371,4 @@ A few habits make these patterns work better. Keep prompts specific; the same cl
 
 Most patterns here are also available interactively. Inside the CLI, `/fp` opens a wizard that lets you pick a functional prompt, enter its prompts, and choose a stop condition on the spot. The wizard does not offer `prompt_for` or `par_dispatch`; call those from Python.
 
-`/broadcast_fp` is meant to apply a chosen functional prompt to the leaves you select. It does not work at present: the handler passes its leaf selection to the pattern as arguments that no pattern accepts, so every leaf fails with a `TypeError`, and the CLI still reports that the broadcast completed. Use `fp.broadcast_to_leaves` or `fp.broadcast_fp` from Python until the handler is fixed. See the [CLI Primer](CLI_PRIMER.md) for the full set of commands.
+`/broadcast_fp` applies a chosen functional prompt to the leaves you select. It runs the pattern on one leaf at a time. When it finishes, it reports how many leaves ran and lists each leaf that failed, with its error. See the [CLI Primer](CLI_PRIMER.md) for the full set of commands.

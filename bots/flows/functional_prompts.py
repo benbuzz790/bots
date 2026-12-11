@@ -53,6 +53,26 @@ logger = logging.getLogger(__name__)
 # Per-bot call counts for conditions.five_iterations (weak keys: no leak, no state on the bot)
 _five_iteration_counts: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
+
+def _reset_condition_state(bot: Bot) -> None:
+    """Forget what the stateful conditions remember about this bot.
+
+    conditions.five_iterations counts its calls and conditions.no_new_tools_used remembers
+    the tools of the previous turn. Every loop (prompt_while, each step of chain_while, each
+    branch of branch_while, ...) calls this before it starts, so a loop that ended for another
+    reason (an exception, a different condition) does not hand its leftover state to the next.
+    """
+    try:
+        _five_iteration_counts.pop(bot, None)
+    except TypeError:
+        pass  # unhashable stand-in for a bot: it never had a count
+    if hasattr(bot, "_previous_tools"):
+        try:
+            del bot._previous_tools
+        except AttributeError:
+            pass
+
+
 # Type Aliases
 Prompt = str  # A string containing a prompt to be sent to the bot
 Response = str  # A string containing a bot's response
@@ -110,11 +130,12 @@ class conditions:
 
     @staticmethod
     def five_iterations(bot: Bot) -> bool:
-        """Stop condition that becomes True on every fifth check for a given bot.
+        """Stop condition that becomes True on the fifth check in a loop.
 
         Use when you want to prevent infinite loops by setting an iteration limit.
-        The count is kept per bot and resets after reaching five, so the
-        condition can be reused for later loops.
+        The count is kept per bot. It starts again at zero for every loop the
+        functional prompts run (and after reaching five), so a loop that stopped
+        early does not shorten the next one.
 
         Args:
             bot (Bot): The bot being checked
@@ -134,6 +155,8 @@ class conditions:
         """Check if the bot used the same tools as in the previous response.
 
         Use when you want to stop when the bot stops exploring new tool options.
+        The tools of the previous turn are remembered on the bot; the functional
+        prompts clear that memory at the start of every loop.
 
         Args:
             bot (Bot): The bot to check
@@ -793,6 +816,7 @@ def prompt_while(
 
     responses = []
     nodes = []
+    _reset_condition_state(bot)
     response = bot.respond(first_prompt)
     responses.append(response)
     nodes.append(bot.conversation)
@@ -974,6 +998,7 @@ def chain_while(
     responses = []
     nodes = []
     for p in prompt_list:
+        _reset_condition_state(bot)  # each step is a loop of its own
         response = bot.respond(p)
         responses.append(response)
         nodes.append(bot.conversation)
@@ -1065,6 +1090,7 @@ def branch_while(
     for initial_prompt in prompt_list:
         bot.conversation = original_conversation  # Reset to original state for each branch
         try:
+            _reset_condition_state(bot)  # each branch is a loop of its own
             response = bot.respond(initial_prompt)
             while not stop_condition(bot):
                 response = bot.respond(continue_prompt)
@@ -1103,6 +1129,24 @@ def _save_temp_copy(bot: Bot) -> str:
         except OSError:
             pass
         raise
+
+
+def _load_temp_copy(temp_file: str, source_bot: Bot) -> Bot:
+    """Load one working copy of source_bot from its temp file, for one parallel branch.
+
+    A .bot file does not hold callbacks (they are live objects), so a loaded copy
+    would run silently. Give the copy the source bot's callbacks and bot_id, so
+    progress output, monitoring and per-bot metrics also cover parallel branches.
+    The callbacks object is shared by all branches and is called from several
+    threads at once.
+    """
+    branch_bot = Bot.load(temp_file)
+    branch_bot.autosave = False
+    branch_bot.callbacks = getattr(source_bot, "callbacks", None)
+    source_id = getattr(source_bot, "bot_id", None)
+    if source_id:
+        branch_bot.bot_id = source_id
+    return branch_bot
 
 
 def _cleanup_temp_copy(bot: Bot, temp_file: Optional[str], original_filename: Any, original_autosave: bool) -> None:
@@ -1168,8 +1212,7 @@ def par_branch(
 
         def process_prompt(index: int, prompt: str) -> Tuple[int, Response, ResponseNode]:
             try:
-                branch_bot = Bot.load(temp_file)
-                branch_bot.autosave = False
+                branch_bot = _load_temp_copy(temp_file, bot)
                 response = branch_bot.respond(prompt)
                 new_node = branch_bot.conversation
                 # Don't modify original_conversation here - do it after threads complete
@@ -1190,7 +1233,8 @@ def par_branch(
                     original_conversation.replies.append(new_node.parent)
 
                     responses[idx] = response
-                    nodes[idx] = new_node.parent
+                    # The response node, as branch() returns (not the prompt node above it)
+                    nodes[idx] = new_node
 
                     # Call callback after thread completes if provided
                     if callback:
@@ -1298,8 +1342,8 @@ def par_branch_while(
         index: int, initial_prompt: str, temp_file: str, stop_condition: Condition, continue_prompt: str, use_callback: bool
     ) -> Tuple[int, Response, ResponseNode]:
         try:
-            branch_bot = Bot.load(temp_file)
-            branch_bot.autosave = False
+            branch_bot = _load_temp_copy(temp_file, bot)
+            _reset_condition_state(branch_bot)
             first_response = branch_bot.respond(initial_prompt)
             first_response_node = branch_bot.conversation
             response = first_response
@@ -1338,14 +1382,14 @@ def par_branch_while(
                         # And link the original conversation to the initial prompt node
                         original_conversation.replies.append(first_response_node.parent)
 
-                        # Store the final response and the parent of the final node
+                        # Store the final response and its node, as branch_while() returns
                         responses[idx] = response
-                        nodes[idx] = final_node.parent
+                        nodes[idx] = final_node
 
                         # Call callback after thread completes if provided
                         if callback:
                             try:
-                                callback([response], [final_node.parent])
+                                callback([response], [final_node])
                             except Exception:
                                 logger.warning("par_branch_while: callback failed", exc_info=True)
                     else:
@@ -1496,9 +1540,9 @@ def broadcast_to_leaves(
     def process_leaf(index: int, leaf: ConversationNode):
         """Process a single leaf node with optional iteration in parallel."""
         try:
-            leaf_bot = Bot.load(temp_file)
-            leaf_bot.autosave = False
+            leaf_bot = _load_temp_copy(temp_file, bot)
             leaf_bot.conversation = leaf
+            _reset_condition_state(leaf_bot)
             response = leaf_bot.respond(prompt)
             if continue_prompt is not None and stop_condition is not None:
                 while not stop_condition(leaf_bot):
@@ -1635,8 +1679,7 @@ def broadcast_fp(
     def process_leaf(index: int, leaf: ConversationNode):
         """Process a single leaf node with the functional prompt."""
         try:
-            leaf_bot = Bot.load(temp_file)
-            leaf_bot.autosave = False
+            leaf_bot = _load_temp_copy(temp_file, bot)
             leaf_bot.conversation = leaf
 
             # Execute the functional prompt on this leaf

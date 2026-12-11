@@ -4,6 +4,7 @@ access to:
 - Core bot implementations:
     - AnthropicBot: Claude-based bot implementation
     - ChatGPT_Bot: GPT-based bot implementation
+    - GeminiBot: Gemini-based bot implementation
 - Development tools:
     - toolify: Convert functions to bot tools
 - Tool collections:
@@ -41,6 +42,7 @@ from .dev.decorators import toolify
 # Core bot implementations and base classes
 from .foundation.anthropic_bots import AnthropicBot
 from .foundation.base import load
+from .foundation.gemini_bots import GeminiBot
 from .foundation.models import Engines, Model, ModelResolutionError
 from .foundation.openai_bots import ChatGPT_Bot
 
@@ -58,6 +60,7 @@ __all__ = [
     # Core bot implementations
     "AnthropicBot",
     "ChatGPT_Bot",
+    "GeminiBot",
     "Engines",
     "Model",
     "ModelResolutionError",

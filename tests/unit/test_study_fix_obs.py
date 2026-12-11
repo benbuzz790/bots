@@ -26,9 +26,9 @@ class TestCacheReadPricing:
         cost = calculate_cost("anthropic", SONNET, 0, 0, cache_read_tokens=1_000_000)
         assert cost == pytest.approx(0.30)
 
-    def test_google_cache_read_costs_twenty_five_percent_of_input(self):
+    def test_google_cache_read_costs_ten_percent_of_input(self):
         cost = calculate_cost("google", "gemini-2.5-pro", 0, 0, cache_read_tokens=1_000_000)
-        assert cost == pytest.approx(1.25 * 0.25)
+        assert cost == pytest.approx(1.25 * 0.10)
 
     def test_openai_cache_read_costs_half_of_input(self):
         cost = calculate_cost("openai", "gpt-4o", 0, 0, cache_read_tokens=1_000_000)

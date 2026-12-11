@@ -438,76 +438,32 @@ import math
 
     @pytest.mark.api
     def test_recycle_bin_functionality(self):
-        """Test that Remove-Item sends files to Recycle Bin instead of permanent deletion"""
-        print("\n=== Testing Recycle Bin Functionality ===")
+        """Every delete command removes its target from the working directory.
 
-        # Create test files
+        On Windows the `rm` and `del` commands are rewritten to send the target to the
+        Recycle Bin; `Remove-Item` deletes permanently. This test checks only what both
+        have in common: the command succeeds and the target is gone.
+        """
+        # Absolute paths: the PowerShell session is shared between tests and keeps the
+        # working directory of whichever test used it last, not this test's temp_dir.
         test_files = []
         for i in range(3):
-            filename = f"test_recycle_{i}.txt"
-            filepath = os.path.join(self.temp_dir, filename)
-            with open(filepath, "w") as f:
+            path = os.path.join(self.temp_dir, f"test_recycle_{i}.txt")
+            with open(path, "w") as f:
                 f.write(f"Test content {i}\n")
-            test_files.append(filename)
-            print(f"Created test file: {filename}")
+            test_files.append(path)
 
-        # Test 1: Remove-Item command
-        print("\n--- Test 1: Remove-Item ---")
-        try:
-            result = execute_powershell(f"Remove-Item '{test_files[0]}'", timeout="10")
-            print(f"✅ Remove-Item executed: {result}")
+        for command, path in zip(("Remove-Item", "rm", "del"), test_files):
+            result = execute_powershell(f"{command} '{path}'", timeout="10")
+            self.assertFalse(os.path.exists(path), f"{command} left {path} in place: {result}")
 
-            if not os.path.exists(test_files[0]):
-                print("✅ File removed from filesystem")
-            else:
-                print("❌ File still exists")
-        except Exception as e:
-            print(f"❌ Remove-Item failed: {e}")
-
-        # Test 2: rm alias
-        print("\n--- Test 2: rm alias ---")
-        try:
-            result = execute_powershell(f"rm '{test_files[1]}'", timeout="10")
-            print(f"✅ rm alias executed: {result}")
-
-            if not os.path.exists(test_files[1]):
-                print("✅ File removed from filesystem")
-            else:
-                print("❌ File still exists")
-        except Exception as e:
-            print(f"❌ rm alias failed: {e}")
-
-        # Test 3: del alias
-        print("\n--- Test 3: del alias ---")
-        try:
-            result = execute_powershell(f"del '{test_files[2]}'", timeout="10")
-            print(f"✅ del alias executed: {result}")
-
-            if not os.path.exists(test_files[2]):
-                print("✅ File removed from filesystem")
-            else:
-                print("❌ File still exists")
-        except Exception as e:
-            print(f"❌ del alias failed: {e}")
-
-        # Test 4: Test with directory
-        print("\n--- Test 4: Remove directory ---")
         test_dir = os.path.join(self.temp_dir, "test_recycle_dir")
         os.makedirs(test_dir, exist_ok=True)
-        test_file_in_dir = os.path.join(test_dir, "file_in_dir.txt")
-        with open(test_file_in_dir, "w") as f:
+        with open(os.path.join(test_dir, "file_in_dir.txt"), "w") as f:
             f.write("File inside directory")
 
-        try:
-            result = execute_powershell(f"Remove-Item '{test_dir}' -Recurse", timeout="10")
-            print(f"✅ Directory removal executed: {result}")
-
-            if not os.path.exists(test_dir):
-                print("✅ Directory removed from filesystem")
-            else:
-                print("❌ Directory still exists")
-        except Exception as e:
-            print(f"❌ Directory removal failed: {e}")
+        result = execute_powershell(f"Remove-Item '{test_dir}' -Recurse", timeout="10")
+        self.assertFalse(os.path.exists(test_dir), f"Remove-Item -Recurse left the directory in place: {result}")
 
         # Test 5: Verify Remove-ItemSafely function exists
         print("\n--- Test 5: Verify function exists ---")

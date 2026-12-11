@@ -166,7 +166,7 @@ A loaded bot continues from the node where it was saved, with its tools ready to
 
 Save a bot after it has learned something expensive, such as the layout of a codebase. Then start later sessions from that file.
 
-One limit: a `.bot` file can hold only module-level values that can be serialized. A value that cannot be (an open connection, for example) is left out, or `save` raises a `ValueError` if the value is a list or dict that a tool reads. Create such values inside the tool function.
+One limit: a `.bot` file can hold only module-level values that can be serialized. A value that cannot be (an open connection, for example) is left out. If a tool reads that value, `save` raises a `ValueError` that names it instead. Create such values inside the tool function.
 
 ### Copy
 
@@ -192,7 +192,7 @@ Each provider has a bot class. All three classes have the same interface, so you
 |---|---|---|---|---|
 | Anthropic | `AnthropicBot` | `from bots import AnthropicBot` | `CLAUDE_SONNET_LATEST` | `ANTHROPIC_API_KEY` |
 | OpenAI | `ChatGPT_Bot` | `from bots import ChatGPT_Bot` | `GPT41` | `OPENAI_API_KEY` |
-| Google | `GeminiBot` | `from bots.foundation.gemini_bots import GeminiBot` | `GEMINI25_FLASH` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` |
+| Google | `GeminiBot` | `from bots import GeminiBot` | `GEMINI25_FLASH` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` |
 
 Models are members of `Engines` (also available as `Model`), defined in [`bots/foundation/models.py`](bots/foundation/models.py). Each entry holds the model ID, the token limit and the prices.
 
@@ -335,7 +335,7 @@ The CLI is an interactive terminal session with a bot. The bot starts with tools
 python -m bots.dev
 ```
 
-Type a message to talk to the bot. Type a command that starts with `/` to control the session. Press Ctrl+C to return to the prompt. After `/load`, or after the CLI restores the bot from a backup, Ctrl+C stops the wait, not the work: a tool that is already running continues in the background and can still change files.
+Type a message to talk to the bot. Type a command that starts with `/` to control the session. Press Ctrl+C to interrupt the bot. The CLI sends the interrupt to the running tool call, and every tool call still gets a result, so the conversation stays valid. If a tool does not stop within 2 seconds, the CLI says so and keeps waiting. Press Ctrl+C again to stop waiting; the tool then continues in the background and can still change files.
 
 | Commands | Purpose |
 |---|---|

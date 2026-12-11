@@ -24,7 +24,7 @@ make install-dev    # Linux/Mac
 .\make.ps1 install-dev  # Windows
 ```
 
-`requirements-dev.txt` pins black (26.12.0) and isort (9.0.2) to the versions CI uses. A different version formats code differently, so install from this file rather than installing the formatters yourself.
+`requirements-dev.txt` pins black (26.12.0) and isort (9.0.2) to the versions CI uses. A different version formats code differently, so install from this file rather than installing the formatters yourself. `pip install -e ".[dev]"` installs the same development requirements.
 
 ### 2. Set Up Pre-commit Hooks (Recommended)
 
@@ -68,7 +68,7 @@ make clean        # Remove temporary files
 pytest tests -m "not api and not installation"
 ```
 
-This selection is not fully offline. Two tests that call the Anthropic API have no `api` marker: `tests/unit/test_model_validation.py::TestModelAvailability` and `tests/integration/test_prompt_naming_fixed.py`. They skip themselves, or fall back, when `ANTHROPIC_API_KEY` is not set. Unset the key if you want to be sure that nothing is billed.
+Tests that call a provider API carry the `api` marker, so this selection should not make billed calls. If you find one that does, add the marker.
 
 Other useful selections:
 

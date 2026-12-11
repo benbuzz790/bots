@@ -24,10 +24,9 @@ Once inside, type a message to talk to the bot, type a slash command to control 
 
 You can put one command at the end of a message. The CLI sends the message first, then runs the command, so `Fix the failing tests /auto` sends the task and then lets the bot work on its own. Only a registered command counts: a message that ends in something like `/usr/bin` is sent as plain text.
 
-Press Ctrl+C to interrupt the bot and return to the prompt. What happens to tools that are running depends on how the bot was created:
+Press Ctrl+C to interrupt the bot and return to the prompt. The tools that already finished keep their results, the rest are recorded as cancelled, and the conversation stays valid. You can keep chatting from there.
 
-- **A bot the CLI created at startup.** The tools that already finished keep their results, the rest are recorded as cancelled, and the conversation stays valid. You can keep chatting from there.
-- **A bot from `/load`, or one the CLI restored from a backup** (after `/restore`, `/undo` or a failed message). The response runs in a worker thread. Ctrl+C stops the wait and gives you the prompt back, but it does not reach the worker. A tool that is already running continues in the background, and so can the tools after it. They can still change files after the prompt returns. Wait for a long tool to finish, or close the CLI, before you rely on the state of your files.
+A bot from `/load`, or one the CLI restored from a backup (after `/restore`, `/undo` or a failed message), runs its response in a worker thread. Ctrl+C is passed on to that thread, and the CLI waits for it to stop before it gives you the prompt back. Python can deliver the interrupt only between steps of Python code, so a tool that is waiting on a slow command or a network call stops only when that call returns. If the worker is still running after 2 seconds, the CLI says so. Press Ctrl+C a second time to stop waiting: the CLI then warns that the tool is still running in the background and can still change files.
 
 If a message fails (an API error, for example), the CLI prints the error and tries to restore the bot from its automatic backup. Normally that puts the conversation back as it was before the message. There are three limits. The CLI keeps one backup, and if the backup before this message could not be taken, the restore uses the older one, so you lose what happened in between. The restore itself can fail, and the CLI says so. And both steps can be turned off with `/config set auto_backup false` or `/config set auto_restore_on_error false`. For work you cannot lose, use `/save`.
 
@@ -96,9 +95,7 @@ Enter continue_prompt (default: ok):
 # the three endpoints are built in parallel, each as its own branch
 ```
 
-`/broadcast_fp` is the same wizard applied to leaves. It lists the leaves below your current node, asks which ones you want (numbers, or `all`), then is meant to run your chosen pattern on each.
-
-**Known problem: `/broadcast_fp` does not work at present.** The handler passes its leaf selection through to the pattern as extra arguments that no pattern accepts. Every leaf fails, no prompt is sent, and the CLI still prints `Broadcast complete`. Until the handler is fixed, move to each leaf (`/leaf`) and send the prompt there, or call `fp.broadcast_to_leaves` from Python. The intended session looks like this:
+`/broadcast_fp` is the same wizard applied to leaves. It lists the leaves below your current node, asks which ones you want (numbers, or `all`), then runs your chosen pattern from each selected leaf, one leaf at a time. When it finishes, you are back on the node where you started. The result says on how many leaves the pattern ran; if it failed on any leaf, it lists each failure with its error. A pattern that catches its own errors, such as `branch`, counts as failed on a leaf when any of its steps produced no response.
 
 ```text
 You: /broadcast_fp
@@ -107,6 +104,7 @@ Select leaves (comma-separated numbers or 'all'): all
 Select functional prompt (number or name): single_prompt
 Enter prompt: Add input validation and error handling.
 # every endpoint gets the same treatment
+System: Broadcast complete: single_prompt ran on 3 of 3 leaves
 ```
 
 `/combine_leaves` merges the endpoints below your current node into one result using a recombinator. `concatenate` simply joins them; `llm_merge` has a bot synthesize them into a unified answer; `llm_vote` has a bot pick the best one; and `llm_judge` has a bot rank them with reasoning. Run it bare to list the recombinators, then again with a number or a name:
@@ -127,7 +125,7 @@ The two functional prompts that need Python arguments, `prompt_for` and `par_dis
 
 ## Saving, loading, and undoing
 
-`/save` writes the whole bot to a `.bot` file, including the entire conversation tree, every tool as source code, and the configuration; `/load` restores it. Loading puts you back on the node where the bot was saved, even if the tree has other branches below or beside it. (Files saved by older versions don't record that position; they open at the most recent reply.) Both commands prompt for the filename: `/save` asks for a name (`.bot` is added if missing), and `/load` lists the `.bot` files in the current directory and accepts a filename or a number from that list.
+`/save` writes the whole bot to a `.bot` file, including the entire conversation tree, every tool as source code, and the configuration; `/load` restores it. Loading puts you back on the node where the bot was saved, even if the tree has other branches below or beside it, and every label in the tree works again, including labels on nodes above that one. (Files saved by older versions don't record that position; they open at the most recent reply.) Both commands prompt for the filename: `/save` asks for a name (`.bot` is added if missing), and `/load` lists the `.bot` files in the current directory and accepts a filename or a number from that list.
 
 ```text
 /save
@@ -138,9 +136,11 @@ Load filename (or number from list): 1
 
 For lighter-weight safety within a session, the CLI keeps one backup of the bot state. It takes the backup automatically before each of your messages and before `/fp`, `/broadcast_fp`, `/combine_leaves`, `/auto`, and `/load`. `/backup` takes one on demand, `/backup_info` reports what's stored, and `/restore` rolls back to it. `/undo` is a shorthand for `/restore`, handy right after a step you'd rather take back.
 
-If the bot is editing real files, `/auto_stash` adds a layer of protection by creating a git stash before each of your messages, with an AI-generated description, so you can experiment and roll the working tree back. The stash covers changes to tracked files only. A new file that git does not track yet is not in the stash, so there is no snapshot of it to go back to: `git add` new files you care about, or copy them, before you let the bot edit them. The CLI tells you each time it creates a stash. `/load_stash` applies a specific stash by index or by part of its name.
+If the bot is editing real files, `/auto_stash` adds a layer of protection by creating a git stash before each of your messages, with an AI-generated description, so you can experiment and roll the working tree back. The stash includes new files that git does not track yet (`git stash push -u`); files that `.gitignore` excludes are not included. The CLI tells you each time it creates a stash. `/load_stash` applies a specific stash by index or by part of its name.
 
 `/load_stash` runs `git stash apply` on the working tree as it is now. It does not first put the tree back to an earlier state. If your current edits touch the same lines as the stash, git rejects the apply or leaves conflict markers, and the CLI shows the git error. To keep your current edits, commit them or run `git stash push` yourself before you use `/load_stash`. The stash stays in the list after it is applied.
+
+If the stash holds a new file and a different file of the same name now exists, `/load_stash` renames the existing file to `<name>.before-stash` before it applies the stash, and lists each renamed file, also when the apply then fails. A file that is identical to the stashed one is simply replaced. A path inside a directory that is a link (a symlink or junction) is left alone, so a file outside the working tree is never removed or renamed; git then refuses that path.
 
 ```text
 /auto_stash          # toggle automatic git stashing on
