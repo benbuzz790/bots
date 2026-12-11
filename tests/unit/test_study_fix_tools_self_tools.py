@@ -2,9 +2,8 @@
 
 1. branch_self grafted earlier branches again (each deep copy already held them),
    so N prompts produced N(N+1)/2 children instead of N.
-2. Branch nodes were left under a tool_use node without a tool_result, and
-   subagent copied the bot at a tool_use node without one either (and grafted
-   nothing back, because it read replies from the subagent's final leaf).
+2. Branch nodes were left under a tool_use node without a tool_result.
+   (subagent now starts a fresh conversation, see issue #266.)
 
 These use a small stub bot: no network, no API keys.
 """
@@ -93,14 +92,12 @@ def test_branch_nodes_carry_tool_result_for_the_tool_use():
     assert bot.conversation is assistant
 
 
-def test_subagent_grafts_its_work_back_with_tool_result():
+def test_subagent_works_in_a_separate_conversation():
+    # Issue #266: the subagent starts fresh, so nothing is grafted onto the caller.
     bot, assistant = _bot_at_tool_use("subagent")
     result = subagent(tasks="['task one']", _bot=bot)
     assert result.startswith("Completed 1 tasks"), result
-    branches = _first_user_nodes(assistant)
-    assert len(branches) == 1, [n.content for n in assistant.replies]
-    node = branches[0]
-    assert node.content.endswith("task one")
-    assert [r.get("tool_use_id") for r in node.tool_results] == ["toolu_1"]
-    assert node.parent is assistant
+    assert "reply to: Task 1/1: task one" in result
+    assert assistant.replies == []
+    assert assistant.pending_results == []
     assert bot.conversation is assistant

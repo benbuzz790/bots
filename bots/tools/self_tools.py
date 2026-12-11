@@ -750,17 +750,20 @@ def _remove_dummy_from_tree(node, dummy_content):
 
 @toolify()
 def subagent(tasks: str, max_iterations: str = "20", _bot: Optional[Bot] = None) -> str:
-    """Create a subagent that works on a list of tasks iteratively.
+    """Start a new agent that works through a list of tasks and returns its result.
 
-    The subagent will work through the tasks one by one, using tools as needed.
-    Unlike branch_self, this creates a single linear conversation path.
+    The subagent is a fresh bot: same model, settings, tools and API key as you,
+    but an empty conversation. It does not see your conversation, so each task
+    must include all the context it needs. It works through the tasks in order,
+    using tools as needed, and only its final response comes back to you.
+    Use branch_self instead when the work needs your current conversation.
 
     Parameters:
         tasks (str): List of tasks as a string array, like ['task 1', 'task 2']
-        max_iterations (str): Maximum number of iterations (default: "20")
+        max_iterations (str): Maximum tool-use rounds per task (default: "20")
 
     Returns:
-        str: Summary of completed tasks and final response
+        str: Number of tasks completed and the subagent's final response
     """
     if _bot is None:
         return "Error: Bot reference not provided"
@@ -780,27 +783,15 @@ def subagent(tasks: str, max_iterations: str = "20", _bot: Optional[Bot] = None)
 
         from bots.flows import functional_prompts as fp
 
-        # Create a copy of the bot for the subagent
-        subagent_bot = copy.deepcopy(bot)
+        # Copy the bot but not its conversation: mapping the cursor node to a new
+        # empty root in the memo makes the copy start from that root, and the
+        # caller's tree is never copied. Class, model, settings, tools and key carry over.
+        node_class = type(bot.conversation)
+        fresh_root = node_class._create_empty(node_class)
+        subagent_bot = copy.deepcopy(bot, {id(bot.conversation): fresh_root})
+        subagent_bot.conversation = fresh_root
         subagent_bot.autosave = False
-
-        # The copy sits on the assistant node that called this tool. Like branch_self,
-        # give every tool call on that node a placeholder result, so the subagent's first
-        # message carries the tool_results the API requires after a tool_use.
-        branching_node = subagent_bot.conversation
-        existing_reply_count = len(branching_node.replies)
-        if branching_node.tool_calls:
-            answered = {r.get("tool_use_id") for r in branching_node.pending_results}
-            for tool_call in branching_node.tool_calls:
-                if tool_call.get("id") in answered:
-                    continue
-                if tool_call.get("name") == "subagent":
-                    placeholder = "Subagent in progress..."
-                else:
-                    placeholder = "[Parallel tool execution - result pending]"
-                branching_node.pending_results.append(
-                    subagent_bot.tool_handler.generate_response_schema(tool_call, placeholder)
-                )
+        subagent_bot.tool_handler.clear()
 
         responses = []
         for i, task in enumerate(task_list, 1):
@@ -814,14 +805,6 @@ def subagent(tasks: str, max_iterations: str = "20", _bot: Optional[Bot] = None)
                 response = subagent_bot.respond("ok")
                 responses.append(response)
                 iterations += 1
-
-        # Stitch the subagent's work (the nodes it added at the branching point) back
-        # onto the main bot. subagent_bot.conversation is now the final leaf, so its
-        # replies are empty; use the branching node recorded before the work started.
-        new_nodes = branching_node.replies[existing_reply_count:]
-        bot.conversation.replies.extend(new_nodes)
-        for node in new_nodes:
-            node.parent = bot.conversation
 
         return f"Completed {len(task_list)} tasks. Final response:\n\n{responses[-1]}"
 
