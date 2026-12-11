@@ -400,6 +400,37 @@ class ConversationNode:
             current = current.parent
         return current
 
+    def __deepcopy__(self, memo: Dict[int, Any]) -> "ConversationNode":
+        """Copy the whole tree this node belongs to, without recursing per node.
+
+        The default deepcopy follows parent and replies links recursively, several stack
+        frames per message, so long conversations hit the recursion limit (issue #226).
+        Here every node of the tree is copied in a loop and linked up afterwards.
+
+        Returns:
+            ConversationNode: The copy of this node, inside a copy of the whole tree
+        """
+        if id(self) in memo:
+            return memo[id(self)]
+        nodes: List[ConversationNode] = []
+        stack = [self._find_root()]
+        while stack:
+            node = stack.pop()
+            nodes.append(node)
+            stack.extend(node.replies)
+        for node in nodes:
+            memo[id(node)] = node.__class__.__new__(node.__class__)
+        for node in nodes:
+            new_node = memo[id(node)]
+            for key, value in node.__dict__.items():
+                if key == "parent":
+                    new_node.parent = None if value is None else memo[id(value)]
+                elif key == "replies":
+                    new_node.replies = [memo[id(reply)] for reply in value]
+                else:
+                    new_node.__dict__[key] = copy.deepcopy(value, memo)
+        return memo[id(self)]
+
     def _path_from_root(self) -> List[int]:
         """Return the reply indices that lead from the root to this node.
 
@@ -4433,12 +4464,14 @@ class Bot(ABC):
             # Temporarily remove callbacks for deepcopy
             self.callbacks = None
 
-            # Create copies
-            copies = [copy.deepcopy(self) for _ in range(other)]
+            # Create copies; restore the original's callbacks and api_key even if copying fails
+            try:
+                copies = [copy.deepcopy(self) for _ in range(other)]
+            finally:
+                self.callbacks = original_callbacks
+                self.api_key = original_api_key
 
-            # Restore callbacks and api_key to original and all copies
-            self.callbacks = original_callbacks
-            self.api_key = original_api_key
+            # Give every copy the same callbacks and api_key
             for bot_copy in copies:
                 bot_copy.callbacks = original_callbacks
                 bot_copy.api_key = original_api_key
