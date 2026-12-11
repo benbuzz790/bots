@@ -178,6 +178,11 @@ def load(filepath: str) -> "Bot":
     return Bot.load(filepath)
 
 
+def _result_id(result: Dict[str, Any]) -> Optional[str]:
+    """The id of the tool call a result answers (Anthropic tool_use_id, OpenAI/Gemini tool_call_id)."""
+    return result.get("tool_use_id") or result.get("tool_call_id")
+
+
 class ConversationNode:
     """Tree-based storage for conversation history and tool interactions.
 
@@ -317,12 +322,36 @@ class ConversationNode:
             ```
         """
         reply = type(self)(**kwargs)
+        carried = self._results_held_by_replies() if reply.role == "user" else []
         reply.parent = self
         self.replies.append(reply)
         if self.pending_results:
             reply.tool_results.extend(self.pending_results)
             self.pending_results = []
+        if carried:
+            held = {_result_id(r) for r in reply.tool_results}
+            reply.tool_results.extend(dict(r) for r in carried if _result_id(r) not in held)
         return reply
+
+    def _results_held_by_replies(self) -> List[Dict[str, Any]]:
+        """Results for this node's tool calls that live only on its existing replies.
+
+        Once a tool turn's results have moved onto the first user reply, a later reply
+        (a new branch, e.g. after /up) would leave the tool calls unanswered, which the
+        Anthropic API rejects (issue #253). _add_reply copies these onto the new reply.
+        Results kept on this node itself (OpenAI, Gemini) or still pending are not returned.
+        """
+        if self.role != "assistant" or not self.tool_calls:
+            return []
+        call_ids = {call.get("id") for call in self.tool_calls if isinstance(call, dict) and call.get("id")}
+        held = {_result_id(r) for r in self.tool_results + self.pending_results}
+        found: Dict[str, Dict[str, Any]] = {}
+        for reply in self.replies:
+            for result in reply.tool_results:
+                result_id = _result_id(result)
+                if result_id in call_ids and result_id not in held and result_id not in found:
+                    found[result_id] = result
+        return list(found.values())
 
     def _sync_tool_context(self) -> None:
         """Synchronize tool results across all sibling nodes of self.
