@@ -4575,60 +4575,58 @@ class Bot(ABC):
                 name_display = base_name
             content = node.content if hasattr(node, "content") else str(node)
             wrapped_content = "\n".join(
-                textwrap.wrap(
-                    content, width=available_width, initial_indent=indent + "â”‚ ", subsequent_indent=indent + "â”‚ "
-                )
+                textwrap.wrap(content, width=available_width, initial_indent=indent + "│ ", subsequent_indent=indent + "│ ")
             )
             tool_info = []
             if hasattr(node, "tool_calls") and node.tool_calls:
-                tool_info.append(f"{indent}â”‚ Tool Calls:")
+                tool_info.append(f"{indent}│ Tool Calls:")
                 for call in node.tool_calls:
                     if isinstance(call, dict):
-                        tool_info.append(f"{indent}â”‚   - {call.get('name', 'unknown')}")
+                        tool_info.append(f"{indent}│   - {call.get('name', 'unknown')}")
             if hasattr(node, "tool_results") and node.tool_results:
-                tool_info.append(f"{indent}â”‚ Tool Results:")
+                tool_info.append(f"{indent}│ Tool Results:")
                 for result in node.tool_results:
                     if isinstance(result, dict):
-                        tool_info.append(f"{indent}â”‚   - {str(result.get('content', ''))[:available_width]}")
+                        tool_info.append(f"{indent}│   - {str(result.get('content', ''))[:available_width]}")
             if hasattr(node, "pending_results") and node.pending_results:
-                tool_info.append(f"{indent}â”‚ Pending Results:")
+                tool_info.append(f"{indent}│ Pending Results:")
                 for result in node.pending_results:
                     if isinstance(result, dict):
-                        tool_info.append(f"{indent}â”‚   - {str(result.get('content', ''))[:available_width]}")
+                        tool_info.append(f"{indent}│   - {str(result.get('content', ''))[:available_width]}")
                     else:
                         raise ValueError()
-            messages.append(f"{indent}â”œâ”€ {name_display}")
+            messages.append(f"{indent}├─ {name_display}")
             messages.append(wrapped_content)
             if hasattr(node, "tool_calls") and node.tool_calls:
-                messages.append(f"{indent}â”‚ Tool Calls:")
+                messages.append(f"{indent}│ Tool Calls:")
                 for call in node.tool_calls:
                     if isinstance(call, dict):
-                        messages.append(f"{indent}â”‚   - {call.get('name', 'unknown')}")
+                        messages.append(f"{indent}│   - {call.get('name', 'unknown')}")
             if hasattr(node, "tool_results") and node.tool_results:
-                messages.append(f"{indent}â”‚ Tool Results:")
+                messages.append(f"{indent}│ Tool Results:")
                 for result in node.tool_results:
                     if isinstance(result, dict):
-                        messages.append(f"{indent}â”‚   - {str(result.get('content', ''))[:available_width]}")
+                        messages.append(f"{indent}│   - {str(result.get('content', ''))[:available_width]}")
             if hasattr(node, "pending_results") and node.pending_results:
-                messages.append(f"{indent}â”‚ Pending Results:")
+                messages.append(f"{indent}│ Pending Results:")
                 for result in node.pending_results:
                     if isinstance(result, dict):
-                        messages.append(f"{indent}â”‚   - {str(result.get('content', ''))[:available_width]}")
-            messages.append(f"{indent}â””" + "â”€" * 40)
+                        messages.append(f"{indent}│   - {str(result.get('content', ''))[:available_width]}")
+            messages.append(f"{indent}└" + "─" * 40)
             if hasattr(node, "replies") and node.replies:
                 for reply in node.replies:
                     messages.extend(format_conversation(reply, level + 1))
             return messages
 
         lines = []
-        lines.append("â•”" + "â•" * 12)
-        lines.append(f"â•‘ {self.name}")
-        lines.append(f"â•‘ Role: {self.role}")
-        lines.append(f"â•‘ Model: {self.model_engine.value}")
+        lines.append("╔" + "═" * 12)
+        lines.append(f"║ {self.name}")
+        lines.append(f"║ Role: {self.role}")
+        lines.append(f"║ Model: {self.model_engine.value}")
         if self.tool_handler:
             tool_count = len(self.tool_handler.tools)
-            lines.append(f"â•‘ Tools Available: {tool_count}")
-        lines.append("â•š" + "â•" * 78 + "â•\n")
+            lines.append(f"║ Tools Available: {tool_count}")
+        lines.append("╚" + "═" * 78 + "╝\n")
         if self.conversation:
             root = self.conversation
             while hasattr(root, "parent") and root.parent:
