@@ -4,6 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- `AnthropicBot` takes `thinking` and `effort` (sent as `output_config.effort`), left out of the request when unset and saved with the bot. Thinking blocks in a reply are now sent back on the next request (#275).
 - Moved the piano synthesizer and the `@lazy` decorators out to separate repositories; `@lazy` now lives in `lazy-impl` (#264).
 - Refactored `meta_tools`: simpler `message_bot`, and `initialize_file_bot` takes a model choice (#267).
 - Rewrote the README and the primers as narrative prose (#269).

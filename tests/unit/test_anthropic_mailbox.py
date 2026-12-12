@@ -59,7 +59,6 @@ def test_temperature_is_not_sent_when_sdk_rejects_it(monkeypatch):
     "blocks, expected, inserts_placeholder",
     [
         ([{"type": "text", "text": "Answer"}], "Answer", False),
-        ([{"type": "thinking", "thinking": "Reasoning"}, {"type": "text", "text": "Answer"}], "Answer", False),
         ([{"type": "tool_use"}, {"type": "text", "text": "Answer"}], "Answer", False),
         ([{"type": "text", "text": "First"}, {"type": "text", "text": "Second"}], "FirstSecond", False),
         ([{"type": "text", "text": ""}, {"type": "text", "text": "Answer"}], "Answer", False),
@@ -69,7 +68,6 @@ def test_temperature_is_not_sent_when_sdk_rejects_it(monkeypatch):
             False,
         ),
         ([{"type": "tool_use"}], "~", True),
-        ([{"type": "thinking", "thinking": "Reasoning"}], "~", True),
         ([{"type": "text", "text": ""}], "~", True),
         ([], "~", True),
     ],
@@ -86,3 +84,6 @@ def test_response_combines_text_blocks(blocks, expected, inserts_placeholder):
         assert response.content[1:] == original_content
     else:
         assert response.content == original_content
+
+
+# Thinking blocks are covered in test_issue_275.py: they are kept and sent back.
