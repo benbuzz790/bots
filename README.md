@@ -103,6 +103,8 @@ bot = AnthropicBot(
 | `model_engine` | `Engines.CLAUDE_SONNET_LATEST` | The model to use. See [Providers and models](#providers-and-models). |
 | `max_tokens` | `32000` | Maximum length of one response. |
 | `temperature` | `0.3` | Randomness of the response. It is sent only if the model and the installed SDK accept it. Recent Claude models and version 2 of the `anthropic` SDK do not. |
+| `thinking` | `None` | `AnthropicBot` only. The `thinking` setting, sent unchanged, for example `{"type": "adaptive"}` or `{"type": "disabled"}`. `None` leaves it out of the request, so the model's default applies. |
+| `effort` | `None` | `AnthropicBot` only. `"low"`, `"medium"`, `"high"`, `"xhigh"` or `"max"`, sent as `output_config={"effort": ...}`. Lower effort uses fewer thinking and output tokens. `None` leaves it out, so the model's default applies. Models accept different values; the API returns an error for a value the model does not accept. |
 | `name` | `"Claude"` | Name of the bot. Used in file names. |
 | `autosave` | `True` | Save the bot to `quicksave.bot` in the current directory after each response. |
 | `api_key` | `None` | API key. If `None`, the bot reads the environment variable. |
