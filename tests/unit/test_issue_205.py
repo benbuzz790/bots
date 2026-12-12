@@ -111,3 +111,35 @@ def test_auto_shows_every_response_once(shown, monkeypatch):
     monkeypatch.setattr(cli, "check_for_interrupt", lambda: False)
     cli.SystemHandler().auto(bot, session.context, [])
     assert shown == [101, 201, 301]
+
+
+def test_par_branch_shows_metrics_of_each_branch_copy(shown, monkeypatch):
+    """/fp par_branch: each branch responds on a copy of the bot, so the metrics to show
+    are the copy's, not those of context.bot_instance (which made no call)."""
+    import bots.flows.functional_prompts as fp
+
+    original = FakeBot([])
+    original.autosave = False
+    original.conversation = SimpleNamespace(replies=[])
+    usages = iter([100, 200])
+
+    def load_copy(temp_file, source_bot):
+        copy = FakeBot([next(usages)])
+        base_respond = copy.respond
+
+        def respond(prompt, role="user"):
+            reply = base_respond(prompt, role)
+            copy.conversation = SimpleNamespace(parent=SimpleNamespace(parent=None))
+            return reply
+
+        copy.respond = respond
+        return copy
+
+    monkeypatch.setattr(fp, "_save_temp_copy", lambda bot: "unused.bot")
+    monkeypatch.setattr(fp, "_load_temp_copy", load_copy)
+    monkeypatch.setattr(fp, "_cleanup_temp_copy", lambda *args: None)
+
+    session = _session(original)
+    callback = session.context.callbacks.get_standard_callback()
+    fp.par_branch(original, ["a", "b"], callback=callback)
+    assert sorted(shown) == [101, 201]
