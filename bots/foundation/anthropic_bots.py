@@ -105,7 +105,8 @@ def _add_thinking_and_effort(create_dict: Dict[str, Any], thinking: Optional[Dic
 
     Both are top-level request parameters: ``thinking`` is sent unchanged, and ``effort``
     goes into ``output_config``, merged with any ``output_config`` already there. Model
-    support is not checked: the API's 400 says what a model rejects.
+    support is not checked: the API's 400 says what a model rejects. ``Messages.create``
+    takes ``output_config`` from anthropic 0.77.0, the declared floor.
     """
     if thinking is not None:
         create_dict["thinking"] = thinking
@@ -443,7 +444,10 @@ class AnthropicMailbox(Mailbox):
             }
             bot_id = _metrics_bot_id(bot)
 
-            if bot.model_engine.supports_temperature and _sdk_accepts_temperature():
+            thinking = getattr(bot, "thinking", None)
+            thinking_on = thinking is not None and thinking.get("type") != "disabled"
+            # The API rejects a non-default temperature while thinking is on.
+            if bot.model_engine.supports_temperature and _sdk_accepts_temperature() and not thinking_on:
                 create_dict["temperature"] = bot.temperature
 
             if bot.system_message:
@@ -452,7 +456,7 @@ class AnthropicMailbox(Mailbox):
             if tools:
                 create_dict["tools"] = tools
 
-            _add_thinking_and_effort(create_dict, getattr(bot, "thinking", None), getattr(bot, "effort", None))
+            _add_thinking_and_effort(create_dict, thinking, getattr(bot, "effort", None))
 
             if span:
                 span.set_attribute("message_count", len(create_dict["messages"]))
