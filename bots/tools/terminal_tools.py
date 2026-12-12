@@ -1087,19 +1087,30 @@ def _build_mojibake_byte_lookup():
 _MOJIBAKE_BYTE_LOOKUP = _build_mojibake_byte_lookup()
 
 
-def _plausible_repair(decoded: str) -> bool:
-    """Reject repairs that produce unlikely characters, to protect valid text."""
+def _plausible_repair(decoded: str, aggressive: bool = False) -> bool:
+    """
+    Reject repairs that produce unlikely characters, to protect valid text.
+
+    Three- and four-byte sequences rarely occur by chance and are accepted.
+    A two-byte sequence is just two Latin-1 characters, which valid text can
+    contain (e.g. "«Ä»" holds Ä» = C4 BB = U+013B). By default only two-byte
+    sequences that decode into Latin-1 (U+00A0-U+00FF, mojibake starting with
+    Â or Ã) are accepted; the rest (Latin Extended, Greek, Cyrillic, Hebrew,
+    Arabic) need aggressive=True.
+    """
     codepoint = ord(decoded)
     if unicodedata.category(decoded) in ("Cc", "Cs", "Cn", "Co"):
         return False
-    # Two-byte sequences can arise in valid Latin text (e.g. a sharp s followed
-    # by a guillemet). Accept only Latin, Greek, Cyrillic, Hebrew and Arabic.
-    if codepoint < 0x800 and codepoint > 0x6FF:
-        return False
+    if codepoint < 0x800:
+        if aggressive:
+            # Still reject scripts past Arabic (e.g. a sharp s followed by a
+            # guillemet decodes to N'Ko).
+            return codepoint <= 0x6FF
+        return codepoint <= 0xFF
     return True
 
 
-def _repair_mojibake_pass(text: str) -> tuple:
+def _repair_mojibake_pass(text: str, aggressive: bool = False) -> tuple:
     """One pass of the general repair. Returns (text, count, replacements)."""
     lookup = _MOJIBAKE_BYTE_LOOKUP
     out = []
@@ -1121,7 +1132,7 @@ def _repair_mojibake_pass(text: str) -> tuple:
                 decoded = bytes(raw).decode("utf-8")
             except UnicodeDecodeError:
                 decoded = None
-            if decoded is not None and _plausible_repair(decoded):
+            if decoded is not None and _plausible_repair(decoded, aggressive):
                 out.append(decoded)
                 count += 1
                 previous = replacements.get(chunk, (decoded, 0))[1]
@@ -1133,15 +1144,17 @@ def _repair_mojibake_pass(text: str) -> tuple:
     return "".join(out), count, replacements
 
 
-def _repair_mojibake_general(text: str, max_passes: int = 3) -> tuple:
+def _repair_mojibake_general(text: str, max_passes: int = 3, aggressive: bool = False) -> tuple:
     """
     Repair UTF-8 text that was mis-decoded as cp1252 or latin-1.
 
     Each run of characters that maps back to one complete, valid UTF-8
     multi-byte sequence is replaced by the character it encodes. Runs that do
     not form valid UTF-8, or that decode to an implausible character, are left
-    alone, so valid accented, CJK and emoji text is not changed. Passes repeat
-    to undo mojibake that was encoded more than once.
+    alone, so valid accented, CJK and emoji text is not changed. Two-byte runs
+    that decode outside Latin-1 are ambiguous and are repaired only when
+    aggressive is True. Passes repeat to undo mojibake that was encoded more
+    than once.
 
         Returns:
         tuple: (repaired_text, replacement_count, replacements_made)
@@ -1149,7 +1162,7 @@ def _repair_mojibake_general(text: str, max_passes: int = 3) -> tuple:
     total = 0
     replacements = {}
     for _ in range(max_passes):
-        text, count, made = _repair_mojibake_pass(text)
+        text, count, made = _repair_mojibake_pass(text, aggressive)
         if count == 0:
             break
         total += count
@@ -1160,7 +1173,7 @@ def _repair_mojibake_general(text: str, max_passes: int = 3) -> tuple:
 
 
 @toolify()
-def repair_mojibake(file_path: str, backup: str = "true") -> str:
+def repair_mojibake(file_path: str, backup: str = "true", aggressive: str = "false") -> str:
     """
     Repair mojibake (corrupted UTF-8) characters in a text file.
 
@@ -1175,9 +1188,17 @@ def repair_mojibake(file_path: str, backup: str = "true") -> str:
     repeatedly if the text was mis-decoded more than once. Valid accented,
     CJK and emoji text is left unchanged.
 
+    A two-character run such as "Ä»" is ambiguous: it may be mojibake for a
+    letter like "Ļ", or valid text (a quoted "«Ä»"). By default only two-byte
+    runs that decode to a Latin-1 character (U+00A0-U+00FF, such as "Ã©" to
+    "é" or "Â³" to "³") are repaired. Pass aggressive="true" to also repair
+    two-byte runs that decode to Latin Extended, Greek, Cyrillic, Hebrew or
+    Arabic letters; use it only on files known to hold such mojibake.
+
         Args:
         file_path: Path to the file to repair
         backup: Whether to create a .bak backup file (default: "true")
+        aggressive: Whether to repair ambiguous two-byte runs (default: "false")
 
         Returns:
         str: Summary of repairs made
@@ -1227,7 +1248,7 @@ def repair_mojibake(file_path: str, backup: str = "true") -> str:
 
         # Then repair any UTF-8 sequence mis-decoded as cp1252 or latin-1
         repaired_text, text_replacement_count, text_replacements_made = _repair_mojibake_general(
-            repaired_bytes.decode("utf-8")
+            repaired_bytes.decode("utf-8"), aggressive=aggressive.lower() == "true"
         )
 
         total_replacements = byte_replacement_count + text_replacement_count

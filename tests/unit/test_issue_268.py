@@ -88,3 +88,32 @@ def test_line_endings_preserved(tmp_path, newline):
     path.write_bytes(b"a " + mojibake + newline + b"b" + newline)
     repair_mojibake(str(path), backup="false")
     assert path.read_bytes() == "a ×".encode("utf-8") + newline + b"b" + newline
+
+
+# Two-byte runs that decode to a letter outside Latin-1 are ambiguous: valid
+# text such as a quoted letter forms them by chance (PR #276 review).
+AMBIGUOUS_TEXTS = [
+    "Der Buchstabe «Ä»",
+    "Ä» Ð¿",
+]
+
+
+@pytest.mark.parametrize("text", AMBIGUOUS_TEXTS)
+def test_ambiguous_two_byte_text_unchanged_by_default(tmp_path, text):
+    path = tmp_path / "valid.md"
+    original = (text + "\n").encode("utf-8")
+    path.write_bytes(original)
+    result = repair_mojibake(str(path), backup="false")
+    assert result.startswith("No mojibake found"), result
+    assert path.read_bytes() == original
+    assert _repair_mojibake_general(text) == (text, 0, {})
+
+
+def test_ambiguous_two_byte_repair_needs_opt_in(tmp_path):
+    text = _mojibake("Привет")
+    assert _repair_mojibake_general(text)[0] == text
+    assert _repair_mojibake_general(text, aggressive=True)[0] == "Привет"
+    path = tmp_path / "doc.md"
+    path.write_bytes(text.encode("utf-8"))
+    repair_mojibake(str(path), backup="false", aggressive="true")
+    assert path.read_bytes().decode("utf-8") == "Привет"
