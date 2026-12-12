@@ -6,6 +6,7 @@ the assistant message on the next request.
 """
 
 import os
+import re
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -200,6 +201,49 @@ def test_node_without_thinking_blocks_builds_as_before():
     user = root._add_reply(role="user", content="Hi")
     reply = user._add_reply(role="assistant", content="Hello")
     assert reply._build_messages()[-1]["content"] == [{"type": "text", "text": "Hello"}]
+
+
+# --- Temperature with thinking ---------------------------------------------------------
+
+
+@pytest.fixture
+def sdk_with_temperature(monkeypatch):
+    """Pretend the installed SDK still accepts ``temperature`` (SDKs before 2.x)."""
+    monkeypatch.setattr(anthropic_bots, "_SDK_ACCEPTS_TEMPERATURE", True)
+
+
+def _temperature_bot(**kwargs):
+    return AnthropicBot(api_key="test-key", model_engine=Engines.CLAUDE46_SONNET, autosave=False, **kwargs)
+
+
+@pytest.mark.parametrize("thinking", [ADAPTIVE, {"type": "enabled", "budget_tokens": 1024}])
+def test_enabled_thinking_leaves_out_temperature(client, sdk_with_temperature, thinking):
+    kwargs = _request(_temperature_bot(thinking=thinking), client)
+    assert kwargs["thinking"] == thinking
+    assert "temperature" not in kwargs
+
+
+@pytest.mark.parametrize("thinking", [None, {"type": "disabled"}])
+def test_temperature_kept_when_thinking_off(client, sdk_with_temperature, thinking):
+    bot = _temperature_bot(thinking=thinking)
+    kwargs = _request(bot, client)
+    assert kwargs["temperature"] == bot.temperature
+
+
+# --- SDK floor ------------------------------------------------------------------------
+
+# 0.77.0 is the first anthropic release whose Messages.create takes ``output_config``,
+# where ``effort`` is sent; older SDKs raise TypeError on it.
+OUTPUT_CONFIG_SDK = (0, 77, 0)
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+@pytest.mark.parametrize("path", ["setup.py", "requirements.txt", os.path.join("bots", "requirements.txt")])
+def test_declared_sdk_floor_accepts_output_config(path):
+    with open(os.path.join(REPO_ROOT, path), encoding="utf-8") as f:
+        match = re.search(r"anthropic>=([\d.]+)", f.read())
+    assert match, f"no anthropic floor in {path}"
+    assert tuple(int(part) for part in match.group(1).split(".")) >= OUTPUT_CONFIG_SDK
 
 
 # --- Live API -----------------------------------------------------------------------
