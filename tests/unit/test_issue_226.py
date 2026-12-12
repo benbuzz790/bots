@@ -92,3 +92,30 @@ def test_failed_copy_keeps_callbacks(monkeypatch):
     except RecursionError:
         pass
     assert bot.callbacks is callbacks
+
+
+def test_bot_copy_with_detached_cursor():
+    """remove_context can drop the cursor's branch from its parent's replies.
+
+    The cursor keeps its parent chain but can't be reached from the root, so the copy
+    must collect nodes from the cursor too, or the backup shares the live conversation.
+    """
+    bot = AnthropicBot(model_engine=Engines.CLAUDE46_SONNET)
+    u1 = bot.conversation._add_reply(role="user", content="u1")
+    a1 = u1._add_reply(role="assistant", content="a1")
+    u2 = a1._add_reply(role="user", content="u2")
+    cursor = u2._add_reply(role="assistant", content="a2")
+    u1.replies.remove(a1)  # detach the branch, as remove_context can
+    bot.conversation = cursor
+
+    [copy_bot] = bot * 1
+
+    copied = copy_bot.conversation
+    assert copied is not cursor
+    assert copied.content == "a2"
+    assert copied.parent is not u2 and copied.parent.content == "u2"
+    assert copied.parent.replies == [copied]
+    assert copied._find_root() is not bot.conversation._find_root()
+    assert copied._find_root().replies[0].content == "u1"
+    copied.content = "changed"
+    assert cursor.content == "a2"

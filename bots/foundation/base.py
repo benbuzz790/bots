@@ -434,19 +434,30 @@ class ConversationNode:
 
         The default deepcopy follows parent and replies links recursively, several stack
         frames per message, so long conversations hit the recursion limit (issue #226).
-        Here every node of the tree is copied in a loop and linked up afterwards.
+        Here every node linked to this one, through parents or replies, is copied in a
+        loop and linked up afterwards.
 
         Returns:
             ConversationNode: The copy of this node, inside a copy of the whole tree
         """
         if id(self) in memo:
             return memo[id(self)]
+        # Follow parent and reply links from this node, not just replies from the root:
+        # remove_context can drop a branch from its parent's replies while the cursor
+        # in it keeps its parent chain, and that node must still be copied.
         nodes: List[ConversationNode] = []
-        stack = [self._find_root()]
+        seen = {id(self)}
+        stack = [self]
         while stack:
             node = stack.pop()
             nodes.append(node)
-            stack.extend(node.replies)
+            linked = list(node.replies)
+            if node.parent is not None:
+                linked.append(node.parent)
+            for other in linked:
+                if id(other) not in seen:
+                    seen.add(id(other))
+                    stack.append(other)
         for node in nodes:
             memo[id(node)] = node.__class__.__new__(node.__class__)
         for node in nodes:
