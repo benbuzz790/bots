@@ -1773,7 +1773,7 @@ class StateHandler:
                     return {"type": "error", "message": f"File not found: {filename}"}
             # Bot.load restores the saved cursor (or the last leaf for older saves);
             # walking to the last reply here would undo it, e.g. by entering a grafted
-            # branch_self branch below the main thread's node.
+            # subagent branch below the main thread's node.
             new_bot = Bot.load(filename)
 
             # Attach CLI callbacks for proper display

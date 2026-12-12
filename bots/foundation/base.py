@@ -464,7 +464,7 @@ class ConversationNode:
         """Return the reply indices that lead from the root to this node.
 
         Saved alongside the tree so load() can put the cursor back on this node,
-        even when it isn't the last-reply leaf (e.g. branch_self branches were grafted
+        even when it isn't the last-reply leaf (e.g. a subagent branch was grafted
         below it).
         """
         path: List[int] = []
@@ -3975,7 +3975,7 @@ class Bot(ABC):
         data["bot_class"] = self.__class__.__name__
         data["model_engine"] = self.model_engine.value
         data["conversation"] = self.conversation._root_dict()
-        # The cursor isn't always the last-reply leaf (e.g. after a branch_self graft),
+        # The cursor isn't always the last-reply leaf (e.g. after a subagent graft),
         # so save where it is and restore it on load.
         data["conversation_cursor"] = self.conversation._path_from_root()
 

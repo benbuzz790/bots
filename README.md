@@ -357,7 +357,7 @@ Type a message to talk to the bot. Type a command that starts with `/` to contro
 A bot can branch, copy and save itself. The `self_tools` module gives these abilities to the bot as tools, so the bot can manage its own context while it works:
 
 - `branch_self` — split into parallel branches, one for each independent subtask.
-- `subagent` — start a fresh bot (same model, settings and tools, empty conversation) for a self-contained task and get its final response. It does not see the caller's conversation, so the task must include the context it needs.
+- `subagent` — start a separate bot for a contained task and get its result.
 - `add_tools` — load more tools from a file during a task.
 - `remove_context` — remove parts of the history that are no longer needed.
 
