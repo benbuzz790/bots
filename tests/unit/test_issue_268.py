@@ -117,3 +117,31 @@ def test_ambiguous_two_byte_repair_needs_opt_in(tmp_path):
     path.write_bytes(text.encode("utf-8"))
     repair_mojibake(str(path), backup="false", aggressive="true")
     assert path.read_bytes().decode("utf-8") == "Привет"
+
+
+def test_two_byte_off_keeps_ambiguous_latin1_text(tmp_path):
+    """ "«Ã»" is valid text but also reads as mojibake for "«û"; the hook's setting keeps it."""
+    text = "Der Buchstabe «Ã» und «Ä»"
+    assert _repair_mojibake_general(text, two_byte=False)[0] == text
+    path = tmp_path / "quoted.txt"
+    path.write_text(text, encoding="utf-8")
+    repair_mojibake(str(path), backup="false", two_byte="false")
+    assert path.read_text(encoding="utf-8") == text
+
+
+def test_two_byte_off_still_repairs_three_byte_mojibake():
+    mojibake = "\u2192 \u2264".encode("utf-8").decode("cp1252")  # → ≤ read as cp1252
+    assert _repair_mojibake_general(mojibake, two_byte=False)[0] == "\u2192 \u2264"
+
+
+def test_hook_skips_two_byte_repairs(tmp_path, monkeypatch):
+    import sys
+
+    from bots.dev import repair_mojibake_hook
+
+    path = tmp_path / "quoted.md"
+    # Valid "«Ã»" next to real mojibake for → (the arrow's UTF-8 bytes read as cp1252)
+    path.write_text("«Ã» " + "\u2192".encode("utf-8").decode("cp1252"), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["hook", str(path)])
+    repair_mojibake_hook.main()
+    assert path.read_text(encoding="utf-8") == "«Ã» \u2192"

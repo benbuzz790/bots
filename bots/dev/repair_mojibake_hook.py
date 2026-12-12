@@ -58,7 +58,9 @@ def main():
 
         try:
             # Run repair_mojibake without backup (pre-commit will handle that)
-            result = repair_mojibake(filepath, backup="false")
+            # Unattended and without a backup: skip two-byte repairs, which can
+            # turn valid text such as "«Ã»" into "«û".
+            result = repair_mojibake(filepath, backup="false", two_byte="false")
 
             # Check if any changes were made
             if "Repaired" in result and "0 mojibake" not in result:
