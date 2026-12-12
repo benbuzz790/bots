@@ -39,7 +39,7 @@ All notable changes to this project will be documented in this file.
     - The Google cache discount is 90% (cached tokens cost 10% of the input price), not 75%.
     - Auto-stash includes untracked files (`git stash push -u`).
     - `/load_stash` renames an existing untracked file that differs from the stashed copy to `<name>.before-stash`, so git can restore the stashed copy. This covers only untracked files in the stash. A conflict in a tracked file can still make the apply fail. A file whose bytes match the stashed copy is removed without a backup, even if its permissions differ.
-- **Behaviour change:** the `subagent` tool now starts a fresh agent (same class, model, settings, tools and API key) with an empty conversation, instead of a copy of the calling bot. The subagent no longer sees the caller's conversation, so each task must carry its own context, and its work is no longer grafted into the caller's tree; only its final response comes back as the tool result. Use `branch_self` for work that needs the current conversation (#266).
+- **Behaviour change:** the `subagent` tool now starts a fresh agent (same class, model, settings, tools and API key) with an empty conversation, instead of a copy of the calling bot. The subagent no longer sees the caller's conversation, so each task must carry its own context, and its work is no longer grafted into the caller's tree; only its final response comes back as the tool result. Use `branch_self` for work that needs the current conversation. Subagents nest at most two levels deep (`MAX_SUBAGENT_DEPTH`), and the first task tells the subagent to do the work itself, so a model can no longer hand the same task on without end (#266).
 
 ## [3.0.0] - 2025-10-03
 

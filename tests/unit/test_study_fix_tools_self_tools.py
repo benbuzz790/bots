@@ -97,7 +97,7 @@ def test_subagent_works_in_a_separate_conversation():
     bot, assistant = _bot_at_tool_use("subagent")
     result = subagent(tasks="['task one']", _bot=bot)
     assert result.startswith("Completed 1 tasks"), result
-    assert "reply to: Task 1/1: task one" in result
+    assert "Task 1/1: task one" in result
     assert assistant.replies == []
     assert assistant.pending_results == []
     assert bot.conversation is assistant

@@ -748,6 +748,13 @@ def _remove_dummy_from_tree(node, dummy_content):
             _remove_dummy_from_tree(child, dummy_content)
 
 
+# How many subagents may be nested inside each other. A fresh subagent sees none of
+# its caller's conversation, and a model may hand the same task on to another
+# subagent, and again, without end (#266). Copies made by branch_self keep the
+# count, so nesting through branch_self is counted too.
+MAX_SUBAGENT_DEPTH = 2
+
+
 @toolify()
 def subagent(tasks: str, max_iterations: str = "20", _bot: Optional[Bot] = None) -> str:
     """Start a new agent that works through a list of tasks and returns its result.
@@ -757,6 +764,8 @@ def subagent(tasks: str, max_iterations: str = "20", _bot: Optional[Bot] = None)
     must include all the context it needs. It works through the tasks in order,
     using tools as needed, and only its final response comes back to you.
     Use branch_self instead when the work needs your current conversation.
+    Subagents can be nested at most MAX_SUBAGENT_DEPTH (2) levels deep; past that
+    this tool returns an error and the work must be done directly.
 
     Parameters:
         tasks (str): List of tasks as a string array, like ['task 1', 'task 2']
@@ -778,6 +787,13 @@ def subagent(tasks: str, max_iterations: str = "20", _bot: Optional[Bot] = None)
     except Exception as e:
         return f"Error parsing parameters: {str(e)}"
 
+    depth = getattr(bot, "_subagent_depth", 0)
+    if depth >= MAX_SUBAGENT_DEPTH:
+        return (
+            f"Error: subagent nesting limit reached ({MAX_SUBAGENT_DEPTH} levels). "
+            "You are already a subagent: do this task yourself with your other tools."
+        )
+
     try:
         import copy
 
@@ -792,11 +808,19 @@ def subagent(tasks: str, max_iterations: str = "20", _bot: Optional[Bot] = None)
         subagent_bot.conversation = fresh_root
         subagent_bot.autosave = False
         subagent_bot.tool_handler.clear()
+        # Private, so it is copied with the bot (branch_self) but never saved.
+        subagent_bot._subagent_depth = depth + 1
 
         responses = []
         for i, task in enumerate(task_list, 1):
             # Execute task
-            response = subagent_bot.respond(f"Task {i}/{len(task_list)}: {task}")
+            prompt = f"Task {i}/{len(task_list)}: {task}"
+            if i == 1:
+                prompt = (
+                    "You are a subagent: another agent gave you these tasks. Do them "
+                    "yourself with your tools rather than passing them on.\n\n" + prompt
+                )
+            response = subagent_bot.respond(prompt)
             responses.append(response)
 
             # Allow tool use
