@@ -907,8 +907,12 @@ class CLICallbacks:
                 responses: The responses generated during processing.
                 nodes: The nodes involved in the processing workflow.
             """
-            if hasattr(self.context, "bot_instance") and self.context.bot_instance:
-                bot = self.context.bot_instance
+            # par_branch and similar flows respond on copies of the bot: show the metrics
+            # of the copy that responded, not those of the original bot.
+            from bots.flows.functional_prompts import responding_bot
+
+            bot = responding_bot() or getattr(self.context, "bot_instance", None)
+            if bot:
                 display_metrics(self.context, bot)
 
         return verbose_callback
