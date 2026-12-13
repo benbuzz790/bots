@@ -100,6 +100,29 @@ logger = logging.getLogger(__name__)
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504, 529}
 
 
+def _add_thinking_and_effort(create_dict: Dict[str, Any], thinking: Optional[Dict[str, Any]], effort: Optional[str]) -> None:
+    """Add the thinking and effort settings to a Messages request, each only if set.
+
+    Both are top-level request parameters: ``thinking`` is sent unchanged, and ``effort``
+    goes into ``output_config``, merged with any ``output_config`` already there. Model
+    support is not checked: the API's 400 says what a model rejects. ``Messages.create``
+    takes ``output_config`` from anthropic 0.77.0, the declared floor.
+    """
+    if thinking is not None:
+        create_dict["thinking"] = thinking
+    if effort is not None:
+        output_config = dict(create_dict.get("output_config") or {})
+        output_config["effort"] = effort
+        create_dict["output_config"] = output_config
+
+
+def _block_to_dict(block: Any) -> Dict[str, Any]:
+    """A response content block as a JSON-safe dict, with every field the API returned."""
+    if hasattr(block, "model_dump"):
+        return block.model_dump(mode="json", exclude_none=True)
+    return {key: value for key, value in vars(block).items() if value is not None}
+
+
 def _is_transient_api_error(error: BaseException) -> bool:
     """Return True for API errors that may succeed on retry.
 
@@ -177,7 +200,12 @@ class AnthropicNode(ConversationNode):
                 entry = {"role": node.role}
                 # The API rejects empty or whitespace-only text blocks.
                 has_text = bool(node.content and node.content.strip())
+                if getattr(node, "text_placeholder", False):
+                    has_text = False  # "~" stood in for a reply that had only thinking
                 content_list = [{"type": "text", "text": node.content}] if has_text else []
+                # Thinking blocks come first in an assistant message, as the API returned them.
+                thinking_blocks = getattr(node, "thinking_blocks", None) or []
+                content_list = [dict(block) for block in thinking_blocks] + content_list
                 if node.tool_calls:
                     for call in node.tool_calls:
                         sub_entry = {"type": "tool_use", **call}
@@ -416,7 +444,10 @@ class AnthropicMailbox(Mailbox):
             }
             bot_id = _metrics_bot_id(bot)
 
-            if bot.model_engine.supports_temperature and _sdk_accepts_temperature():
+            thinking = getattr(bot, "thinking", None)
+            thinking_on = thinking is not None and thinking.get("type") != "disabled"
+            # The API rejects a non-default temperature while thinking is on.
+            if bot.model_engine.supports_temperature and _sdk_accepts_temperature() and not thinking_on:
                 create_dict["temperature"] = bot.temperature
 
             if bot.system_message:
@@ -424,6 +455,8 @@ class AnthropicMailbox(Mailbox):
 
             if tools:
                 create_dict["tools"] = tools
+
+            _add_thinking_and_effort(create_dict, thinking, getattr(bot, "effort", None))
 
             if span:
                 span.set_attribute("message_count", len(create_dict["messages"]))
@@ -616,9 +649,20 @@ class AnthropicMailbox(Mailbox):
                 )
 
             response_text = "".join(block.text for block in response.content if block.type == "text" and block.text)
+            data: Dict[str, Any] = {}
+            # Keep thinking blocks, unchanged, so they go back in the assistant message on the
+            # next request; the API requires them there when thinking is on and tools are used.
+            thinking_blocks = [_block_to_dict(block) for block in response.content if block.type in THINKING_BLOCK_TYPES]
+            if thinking_blocks:
+                data["thinking_blocks"] = thinking_blocks
             if not response_text:
                 response_text = "~"
-                response.content.insert(0, anthropic.types.TextBlock(text=response_text, type="text"))
+                if thinking_blocks:
+                    # Return "~" for display, but don't send an invented text block back
+                    # next to the thinking blocks.
+                    data["text_placeholder"] = True
+                else:
+                    response.content.insert(0, anthropic.types.TextBlock(text=response_text, type="text"))
 
             # while should_continue(response):
             #     if bot.conversation.role == "user":  # base case
@@ -633,7 +677,7 @@ class AnthropicMailbox(Mailbox):
             if e.status_code == 400:
                 pass
             raise e
-        return (response_text, response_role, {})
+        return (response_text, response_role, data)
 
 
 class AnthropicBot(Bot):
@@ -657,6 +701,8 @@ class AnthropicBot(Bot):
         model_engine (Engines): The Anthropic model being used (e.g., GPT4)
         max_tokens (int): Maximum tokens allowed in completion responses
         temperature (float): Response randomness factor (0-1)
+        thinking (Optional[dict]): ``thinking`` request setting, sent only if set
+        effort (Optional[str]): ``output_config.effort`` level, sent only if set
         name (str): Instance name for identification
         role (str): Bot's role identifier
         role_description (str): Detailed description of bot's
@@ -697,6 +743,8 @@ class AnthropicBot(Bot):
         autosave: bool = True,
         enable_tracing: Optional[bool] = None,
         callbacks: Optional[BotCallbacks] = None,  # type: ignore
+        thinking: Optional[Dict[str, Any]] = None,
+        effort: Optional[str] = None,
     ):
         """Initialize an AnthropicBot.
 
@@ -716,6 +764,13 @@ class AnthropicBot(Bot):
             saves to cwd)
             enable_tracing: Enable OpenTelemetry tracing (default: None, uses global setting)
             callbacks: Optional callback system for progress/monitoring (default: None)
+            thinking: The Messages API ``thinking`` setting, sent unchanged, for
+            example ``{"type": "adaptive"}`` or ``{"type": "disabled"}``
+            (default: None, not sent; the model's default applies)
+            effort: Effort level, one of "low", "medium", "high", "xhigh" or
+            "max", sent as ``output_config={"effort": ...}`` (default: None,
+            not sent; the model's default applies). Which values a model
+            accepts is left to the API, which returns a 400 for the rest.
         """
         super().__init__(
             api_key,
@@ -735,6 +790,10 @@ class AnthropicBot(Bot):
 
         # Set bot reference in tool_handler so callbacks can be invoked
         self.tool_handler.bot = self
+
+        # Public attributes, so save/load and copies keep them (see Bot._serialize).
+        self.thinking: Optional[Dict[str, Any]] = thinking
+        self.effort: Optional[str] = effort
 
 
 # class AnthropicTools:
@@ -759,6 +818,8 @@ class AnthropicBot(Bot):
 
 # Anthropic content block types used for tool calls and their results.
 TOOL_BLOCK_TYPES = ("tool_use", "tool_result")
+# Thinking blocks are sent back unchanged and cannot carry cache_control.
+THINKING_BLOCK_TYPES = ("thinking", "redacted_thinking")
 
 
 class CacheController:
@@ -869,7 +930,8 @@ class CacheController:
         if isinstance(content, dict):
             return content.get("type") in TOOL_BLOCK_TYPES
         if isinstance(content, list):
-            blocks = [item for item in content if isinstance(item, dict)]
+            # Thinking blocks can't carry the directive either, so they don't count as text.
+            blocks = [item for item in content if isinstance(item, dict) and item.get("type") not in THINKING_BLOCK_TYPES]
             return bool(blocks) and all(item.get("type") in TOOL_BLOCK_TYPES for item in blocks)
         return False
 
@@ -896,17 +958,19 @@ class CacheController:
             if not any(("cache_control" in item for item in content if isinstance(item, dict))):
                 for item in content:
                     if isinstance(item, dict) and "type" in item:
-                        if item["type"] not in TOOL_BLOCK_TYPES:
+                        if item["type"] not in TOOL_BLOCK_TYPES + THINKING_BLOCK_TYPES:
                             item["cache_control"] = {"type": "ephemeral"}
                             break
                 else:
                     # Only tool blocks: the API also accepts cache_control on them, so use the
                     # last one rather than dropping the directive (shifting may move it later).
-                    blocks = [item for item in content if isinstance(item, dict)]
+                    blocks = [
+                        item for item in content if isinstance(item, dict) and item.get("type") not in THINKING_BLOCK_TYPES
+                    ]
                     if blocks:
                         blocks[-1]["cache_control"] = {"type": "ephemeral"}
         elif isinstance(content, dict) and "cache_control" not in content:
-            if content.get("type") not in TOOL_BLOCK_TYPES:
+            if content.get("type") not in TOOL_BLOCK_TYPES + THINKING_BLOCK_TYPES:
                 content["cache_control"] = {"type": "ephemeral"}
         tool_calls = msg.get("tool_calls", None)
         if tool_calls:

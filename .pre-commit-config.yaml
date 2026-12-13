@@ -37,6 +37,8 @@ repos:
         language: system
         types: [text]
         pass_filenames: true
+        # Files that hold mojibake on purpose, as test fixtures or examples
+        exclude: '(?i)(mojibake|encoding|unicode|issue_268|issue_186)[^/]*\.(py|md)$|^tests/unit/test_python_tools\.py$|^tests/integration/test_python_edit/test_python_edit\.py$'
       - id: remove-boms
         name: Remove BOMs
         entry: python -m bots.dev.remove_boms

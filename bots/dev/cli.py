@@ -907,8 +907,12 @@ class CLICallbacks:
                 responses: The responses generated during processing.
                 nodes: The nodes involved in the processing workflow.
             """
-            if hasattr(self.context, "bot_instance") and self.context.bot_instance:
-                bot = self.context.bot_instance
+            # par_branch and similar flows respond on copies of the bot: show the metrics
+            # of the copy that responded, not those of the original bot.
+            from bots.flows.functional_prompts import responding_bot
+
+            bot = responding_bot() or getattr(self.context, "bot_instance", None)
+            if bot:
                 display_metrics(self.context, bot)
 
         return verbose_callback
@@ -955,8 +959,12 @@ class CLIContext:
         # Track context reduction cooldown (counts down from 3 after each trigger)
         # Starts at 0 so first time tokens exceed threshold, it triggers immediately
         self.context_reduction_cooldown = 0
-        # Track last message metrics (captured once per message, used by both display and auto)
+        # Metrics of the bot's latest API call: set by display_metrics, the session after
+        # each chat message and /auto, from bot.last_metrics. Used by /auto's trim check
+        # and by backups.
         self.last_message_metrics = None
+        # The bot's metrics dict that display_metrics last showed, so a call is shown once
+        self.last_displayed_metrics: Optional[Dict[str, Any]] = None
         # Bot backup system - stores complete bot copies
         self.bot_backup: Optional[Bot] = None
         self.backup_metadata: Dict[str, Any] = {}
@@ -1995,23 +2003,21 @@ class SystemHandler:
 
             def capture_metrics():
                 """Store the metrics of the response that just finished on the context."""
-                try:
-                    from bots.observability import metrics
-
-                    context.last_message_metrics = metrics.get_and_clear_last_metrics()
-                except Exception:
-                    pass
+                latest = _bot_last_metrics(bot)
+                if latest is not None:
+                    context.last_message_metrics = latest
 
             def continue_prompt(b: Bot, iteration: int) -> str:
                 """Choose, display and return the prompt for the next /auto turn.
 
                 Runs right before each continuation is sent, so it sees the metrics of the
                 response just received. prompt_while calls no callback after the first
-                response, so capture that one here. The cooldown starts only when a trim
+                response, so capture and display that one here. The cooldown starts only when a trim
                 prompt is actually sent.
                 """
                 if iteration == 1:
                     capture_metrics()
+                    display_metrics(context, b)
                 wants_trim = (
                     bool(context.last_message_metrics)
                     and _context_tokens(context.last_message_metrics) > context.config.remove_context_threshold
@@ -2811,19 +2817,34 @@ def clean_dict(d: dict, indent: int = 4, level: int = 1):
     return cleaned_dict
 
 
+def _bot_last_metrics(bot: Bot) -> Optional[Dict[str, Any]]:
+    """Return a copy of the bot's own metrics for its latest API call, or None."""
+    latest = getattr(bot, "last_metrics", None)
+    return dict(latest) if isinstance(latest, dict) else None
+
+
 def display_metrics(context: CLIContext, bot: Bot):
-    """Display API metrics if verbose mode is on."""
+    """Display the metrics of the bot's latest API call, if verbose mode is on.
+
+    Reads the bot's own ``last_metrics``, not the process-wide slot behind
+    metrics.get_and_clear_last_metrics(), which every reader clears and every bot
+    overwrites. Each API call is shown at most once: a second call for the same API
+    call (for example the end of /auto after its callback already showed the last
+    response) shows nothing.
+    """
     if not context.config.verbose:
         return
 
     try:
         from bots.observability import metrics
 
-        # Use cached metrics from context if available, otherwise get fresh ones
-        if context.last_message_metrics is not None:
-            last_metrics = context.last_message_metrics
-        else:
-            last_metrics = metrics.get_and_clear_last_metrics()
+        # Bot._call_api stores a new dict for each API call, so identity tells calls apart.
+        latest = getattr(bot, "_last_metrics", None)
+        if not isinstance(latest, dict) or latest is context.last_displayed_metrics:
+            return
+        context.last_displayed_metrics = latest
+        last_metrics = dict(latest)
+        context.last_message_metrics = dict(latest)
 
         # Check if there are any metrics to display
         if last_metrics["input_tokens"] == 0 and last_metrics["output_tokens"] == 0:

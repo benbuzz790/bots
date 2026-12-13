@@ -178,6 +178,11 @@ def load(filepath: str) -> "Bot":
     return Bot.load(filepath)
 
 
+def _result_id(result: Dict[str, Any]) -> Optional[str]:
+    """The id of the tool call a result answers (Anthropic tool_use_id, OpenAI/Gemini tool_call_id)."""
+    return result.get("tool_use_id") or result.get("tool_call_id")
+
+
 class ConversationNode:
     """Tree-based storage for conversation history and tool interactions.
 
@@ -317,12 +322,36 @@ class ConversationNode:
             ```
         """
         reply = type(self)(**kwargs)
+        carried = self._results_held_by_replies() if reply.role == "user" else []
         reply.parent = self
         self.replies.append(reply)
         if self.pending_results:
             reply.tool_results.extend(self.pending_results)
             self.pending_results = []
+        if carried:
+            held = {_result_id(r) for r in reply.tool_results}
+            reply.tool_results.extend(dict(r) for r in carried if _result_id(r) not in held)
         return reply
+
+    def _results_held_by_replies(self) -> List[Dict[str, Any]]:
+        """Results for this node's tool calls that live only on its existing replies.
+
+        Once a tool turn's results have moved onto the first user reply, a later reply
+        (a new branch, e.g. after /up) would leave the tool calls unanswered, which the
+        Anthropic API rejects (issue #253). _add_reply copies these onto the new reply.
+        Results kept on this node itself (OpenAI, Gemini) or still pending are not returned.
+        """
+        if self.role != "assistant" or not self.tool_calls:
+            return []
+        call_ids = {call.get("id") for call in self.tool_calls if isinstance(call, dict) and call.get("id")}
+        held = {_result_id(r) for r in self.tool_results + self.pending_results}
+        found: Dict[str, Dict[str, Any]] = {}
+        for reply in self.replies:
+            for result in reply.tool_results:
+                result_id = _result_id(result)
+                if result_id in call_ids and result_id not in held and result_id not in found:
+                    found[result_id] = result
+        return list(found.values())
 
     def _sync_tool_context(self) -> None:
         """Synchronize tool results across all sibling nodes of self.
@@ -399,6 +428,48 @@ class ConversationNode:
         while current.parent is not None:
             current = current.parent
         return current
+
+    def __deepcopy__(self, memo: Dict[int, Any]) -> "ConversationNode":
+        """Copy the whole tree this node belongs to, without recursing per node.
+
+        The default deepcopy follows parent and replies links recursively, several stack
+        frames per message, so long conversations hit the recursion limit (issue #226).
+        Here every node linked to this one, through parents or replies, is copied in a
+        loop and linked up afterwards.
+
+        Returns:
+            ConversationNode: The copy of this node, inside a copy of the whole tree
+        """
+        if id(self) in memo:
+            return memo[id(self)]
+        # Follow parent and reply links from this node, not just replies from the root:
+        # remove_context can drop a branch from its parent's replies while the cursor
+        # in it keeps its parent chain, and that node must still be copied.
+        nodes: List[ConversationNode] = []
+        seen = {id(self)}
+        stack = [self]
+        while stack:
+            node = stack.pop()
+            nodes.append(node)
+            linked = list(node.replies)
+            if node.parent is not None:
+                linked.append(node.parent)
+            for other in linked:
+                if id(other) not in seen:
+                    seen.add(id(other))
+                    stack.append(other)
+        for node in nodes:
+            memo[id(node)] = node.__class__.__new__(node.__class__)
+        for node in nodes:
+            new_node = memo[id(node)]
+            for key, value in node.__dict__.items():
+                if key == "parent":
+                    new_node.parent = None if value is None else memo[id(value)]
+                elif key == "replies":
+                    new_node.replies = [memo[id(reply)] for reply in value]
+                else:
+                    new_node.__dict__[key] = copy.deepcopy(value, memo)
+        return memo[id(self)]
 
     def _path_from_root(self) -> List[int]:
         """Return the reply indices that lead from the root to this node.
@@ -4433,12 +4504,14 @@ class Bot(ABC):
             # Temporarily remove callbacks for deepcopy
             self.callbacks = None
 
-            # Create copies
-            copies = [copy.deepcopy(self) for _ in range(other)]
+            # Create copies; restore the original's callbacks and api_key even if copying fails
+            try:
+                copies = [copy.deepcopy(self) for _ in range(other)]
+            finally:
+                self.callbacks = original_callbacks
+                self.api_key = original_api_key
 
-            # Restore callbacks and api_key to original and all copies
-            self.callbacks = original_callbacks
-            self.api_key = original_api_key
+            # Give every copy the same callbacks and api_key
             for bot_copy in copies:
                 bot_copy.callbacks = original_callbacks
                 bot_copy.api_key = original_api_key
@@ -4513,60 +4586,58 @@ class Bot(ABC):
                 name_display = base_name
             content = node.content if hasattr(node, "content") else str(node)
             wrapped_content = "\n".join(
-                textwrap.wrap(
-                    content, width=available_width, initial_indent=indent + "â”‚ ", subsequent_indent=indent + "â”‚ "
-                )
+                textwrap.wrap(content, width=available_width, initial_indent=indent + "│ ", subsequent_indent=indent + "│ ")
             )
             tool_info = []
             if hasattr(node, "tool_calls") and node.tool_calls:
-                tool_info.append(f"{indent}â”‚ Tool Calls:")
+                tool_info.append(f"{indent}│ Tool Calls:")
                 for call in node.tool_calls:
                     if isinstance(call, dict):
-                        tool_info.append(f"{indent}â”‚   - {call.get('name', 'unknown')}")
+                        tool_info.append(f"{indent}│   - {call.get('name', 'unknown')}")
             if hasattr(node, "tool_results") and node.tool_results:
-                tool_info.append(f"{indent}â”‚ Tool Results:")
+                tool_info.append(f"{indent}│ Tool Results:")
                 for result in node.tool_results:
                     if isinstance(result, dict):
-                        tool_info.append(f"{indent}â”‚   - {str(result.get('content', ''))[:available_width]}")
+                        tool_info.append(f"{indent}│   - {str(result.get('content', ''))[:available_width]}")
             if hasattr(node, "pending_results") and node.pending_results:
-                tool_info.append(f"{indent}â”‚ Pending Results:")
+                tool_info.append(f"{indent}│ Pending Results:")
                 for result in node.pending_results:
                     if isinstance(result, dict):
-                        tool_info.append(f"{indent}â”‚   - {str(result.get('content', ''))[:available_width]}")
+                        tool_info.append(f"{indent}│   - {str(result.get('content', ''))[:available_width]}")
                     else:
                         raise ValueError()
-            messages.append(f"{indent}â”œâ”€ {name_display}")
+            messages.append(f"{indent}├─ {name_display}")
             messages.append(wrapped_content)
             if hasattr(node, "tool_calls") and node.tool_calls:
-                messages.append(f"{indent}â”‚ Tool Calls:")
+                messages.append(f"{indent}│ Tool Calls:")
                 for call in node.tool_calls:
                     if isinstance(call, dict):
-                        messages.append(f"{indent}â”‚   - {call.get('name', 'unknown')}")
+                        messages.append(f"{indent}│   - {call.get('name', 'unknown')}")
             if hasattr(node, "tool_results") and node.tool_results:
-                messages.append(f"{indent}â”‚ Tool Results:")
+                messages.append(f"{indent}│ Tool Results:")
                 for result in node.tool_results:
                     if isinstance(result, dict):
-                        messages.append(f"{indent}â”‚   - {str(result.get('content', ''))[:available_width]}")
+                        messages.append(f"{indent}│   - {str(result.get('content', ''))[:available_width]}")
             if hasattr(node, "pending_results") and node.pending_results:
-                messages.append(f"{indent}â”‚ Pending Results:")
+                messages.append(f"{indent}│ Pending Results:")
                 for result in node.pending_results:
                     if isinstance(result, dict):
-                        messages.append(f"{indent}â”‚   - {str(result.get('content', ''))[:available_width]}")
-            messages.append(f"{indent}â””" + "â”€" * 40)
+                        messages.append(f"{indent}│   - {str(result.get('content', ''))[:available_width]}")
+            messages.append(f"{indent}└" + "─" * 40)
             if hasattr(node, "replies") and node.replies:
                 for reply in node.replies:
                     messages.extend(format_conversation(reply, level + 1))
             return messages
 
         lines = []
-        lines.append("â•”" + "â•" * 12)
-        lines.append(f"â•‘ {self.name}")
-        lines.append(f"â•‘ Role: {self.role}")
-        lines.append(f"â•‘ Model: {self.model_engine.value}")
+        lines.append("╔" + "═" * 12)
+        lines.append(f"║ {self.name}")
+        lines.append(f"║ Role: {self.role}")
+        lines.append(f"║ Model: {self.model_engine.value}")
         if self.tool_handler:
             tool_count = len(self.tool_handler.tools)
-            lines.append(f"â•‘ Tools Available: {tool_count}")
-        lines.append("â•š" + "â•" * 78 + "â•\n")
+            lines.append(f"║ Tools Available: {tool_count}")
+        lines.append("╚" + "═" * 78 + "╝\n")
         if self.conversation:
             root = self.conversation
             while hasattr(root, "parent") and root.parent:

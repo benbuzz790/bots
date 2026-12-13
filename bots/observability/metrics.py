@@ -376,7 +376,7 @@ def setup_metrics(config=None, reader=None, verbose=False):
                 reader = PeriodicExportingMetricReader(exporter, export_interval_millis=60000)
         elif config.metrics_exporter_type == "none":
             # No exporter - metrics are tracked internally but not exported periodically
-            # CLI can still display metrics on-demand via get_and_clear_last_metrics()
+            # The CLI still shows each call's metrics, from bot.last_metrics
             reader = None
         else:
             # e.g. "prometheus": there is no built-in exporter for it. Say so rather

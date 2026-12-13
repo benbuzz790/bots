@@ -444,6 +444,12 @@ bot.respond("Now summarize the key points")
 bot = AnthropicBot(max_tokens=500)  # Limit output length
 ```
 
+**Lower the effort for short, well-defined tasks:** thinking tokens are billed as output and count against `max_tokens`. `effort` is sent as `output_config.effort`:
+
+```python
+bot = AnthropicBot(effort="low")  # "low", "medium", "high", "xhigh" or "max"
+```
+
 **Monitor token efficiency:**
 
 ```promql
