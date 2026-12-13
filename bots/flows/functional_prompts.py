@@ -39,6 +39,7 @@ Example:
     ... ])
 """
 
+import contextvars
 import logging
 import os
 import tempfile
@@ -1110,6 +1111,29 @@ def branch_while(
     return responses, nodes
 
 
+_responding_bot: contextvars.ContextVar[Optional[Bot]] = contextvars.ContextVar("responding_bot", default=None)
+
+
+def responding_bot() -> Optional[Bot]:
+    """Return the bot copy whose response a callback is being called for, or None.
+
+    par_branch, par_branch_while and broadcast_to_leaves run each branch on a copy of
+    the bot, so the bot passed in has not made those API calls. While such a callback
+    runs, this returns the copy that responded, so the callback can read the copy's own
+    data (for example its last_metrics). None outside those callbacks.
+    """
+    return _responding_bot.get()
+
+
+def _call_branch_callback(callback: Callable, branch_bot: Bot, responses: List[Response], nodes: List[ResponseNode]) -> None:
+    """Call callback(responses, nodes) with responding_bot() returning branch_bot."""
+    token = _responding_bot.set(branch_bot)
+    try:
+        callback(responses, nodes)
+    finally:
+        _responding_bot.reset(token)
+
+
 def _save_temp_copy(bot: Bot) -> str:
     """Save bot to a unique temporary .bot file and return the path actually written.
 
@@ -1217,15 +1241,15 @@ def par_branch(
                 new_node = branch_bot.conversation
                 # Don't modify original_conversation here - do it after threads complete
                 # Just return the node so we can link it properly later
-                return index, response, new_node
+                return index, response, new_node, branch_bot
             except Exception:
                 logger.exception("par_branch: branch %d failed", index)
-                return index, None, None
+                return index, None, None, None
 
         with ThreadPoolExecutor() as executor:
             futures = [executor.submit(process_prompt, i, prompt) for i, prompt in enumerate(prompts)]
             for future in as_completed(futures):
-                idx, response, new_node = future.result()
+                idx, response, new_node, branch_bot = future.result()
 
                 if new_node is not None:
                     # Link the node to the original conversation after thread completes
@@ -1239,7 +1263,7 @@ def par_branch(
                     # Call callback after thread completes if provided
                     if callback:
                         try:
-                            callback([response], [new_node])
+                            _call_branch_callback(callback, branch_bot, [response], [new_node])
                         except Exception:
                             logger.warning("par_branch: callback failed", exc_info=True)
                 else:
@@ -1358,10 +1382,10 @@ def par_branch_while(
             final_node = branch_bot.conversation
 
             # Return the first response node so we can link it properly later
-            return index, response, first_response_node, final_node
+            return index, response, first_response_node, final_node, branch_bot
         except Exception:
             logger.exception("par_branch_while: branch %d failed", index)
-            return index, None, None, None
+            return index, None, None, None, None
 
     try:
         with ThreadPoolExecutor() as executor:
@@ -1373,8 +1397,8 @@ def par_branch_while(
 
             for future in as_completed(futures):
                 result = future.result()
-                if len(result) == 4:
-                    idx, response, first_response_node, final_node = result
+                if len(result) == 5:
+                    idx, response, first_response_node, final_node, branch_bot = result
 
                     if first_response_node is not None and final_node is not None:
                         # Link the first node back to the original conversation
@@ -1389,7 +1413,7 @@ def par_branch_while(
                         # Call callback after thread completes if provided
                         if callback:
                             try:
-                                callback([response], [final_node])
+                                _call_branch_callback(callback, branch_bot, [response], [final_node])
                             except Exception:
                                 logger.warning("par_branch_while: callback failed", exc_info=True)
                     else:
@@ -1549,12 +1573,12 @@ def broadcast_to_leaves(
                     response = leaf_bot.respond(continue_prompt)
                     if callback:
                         try:
-                            callback([response], [leaf_bot.conversation])
+                            _call_branch_callback(callback, leaf_bot, [response], [leaf_bot.conversation])
                         except Exception:
                             logger.warning("broadcast_to_leaves: callback failed", exc_info=True)
             elif callback:
                 try:
-                    callback([response], [leaf_bot.conversation])
+                    _call_branch_callback(callback, leaf_bot, [response], [leaf_bot.conversation])
                 except Exception:
                     logger.warning("broadcast_to_leaves: callback failed", exc_info=True)
             # leaf_bot answered on the original leaf node, so the new nodes are
