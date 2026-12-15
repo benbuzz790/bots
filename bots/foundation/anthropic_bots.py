@@ -23,6 +23,7 @@ Classes:
     AnthropicBot: Main bot implementation for Anthropic's Claude models
     CacheController: Manages conversation history caching for context
         optimization
+    NoCacheController: Sends no cache breakpoints, for one-shot prompts (cache="off")
 """
 
 import inspect
@@ -423,6 +424,7 @@ class AnthropicMailbox(Mailbox):
             self.client = anthropic.Anthropic(api_key=api_key, timeout=timeout)
             conversation: AnthropicNode = bot.conversation
             tools: Optional[List[Dict[str, Any]]] = None
+            cc = cache_controller_for(bot)
             if bot.tool_handler and bot.tool_handler.tools:
                 tools = bot.tool_handler.tools
 
@@ -431,9 +433,9 @@ class AnthropicMailbox(Mailbox):
                     tool.pop("cache_control", None)
 
                 # Add cache_control to the last tool only
-                tools[-1]["cache_control"] = {"type": "ephemeral"}
+                if cc.cache_tools:
+                    tools[-1]["cache_control"] = {"type": "ephemeral"}
 
-            cc = CacheController()
             with bot_step(bot, "build_messages"):
                 messages = cc.manage_cache_controls(conversation._build_messages())
             # Build the create dictionary
@@ -745,6 +747,7 @@ class AnthropicBot(Bot):
         callbacks: Optional[BotCallbacks] = None,  # type: ignore
         thinking: Optional[Dict[str, Any]] = None,
         effort: Optional[str] = None,
+        cache: str = "auto",
     ):
         """Initialize an AnthropicBot.
 
@@ -771,7 +774,14 @@ class AnthropicBot(Bot):
             "max", sent as ``output_config={"effort": ...}`` (default: None,
             not sent; the model's default applies). Which values a model
             accepts is left to the API, which returns a 400 for the rest.
+            cache: Prompt-caching policy, a key of ``CACHE_CONTROLLERS``:
+            "auto" (default) places cache breakpoints with CacheController;
+            "off" sends none (NoCacheController). Use "off" for one-shot
+            prompts that are never sent again: a cache write costs 1.25x the
+            input price and pays off only when a later call reads it.
         """
+        if cache not in CACHE_CONTROLLERS:
+            raise ValueError(f"cache must be one of {sorted(CACHE_CONTROLLERS)}, not {cache!r}")
         super().__init__(
             api_key,
             model_engine,
@@ -794,6 +804,7 @@ class AnthropicBot(Bot):
         # Public attributes, so save/load and copies keep them (see Bot._serialize).
         self.thinking: Optional[Dict[str, Any]] = thinking
         self.effort: Optional[str] = effort
+        self.cache: str = cache
 
 
 # class AnthropicTools:
@@ -835,7 +846,12 @@ class CacheController:
     The controller maintains a balance between preserving important context and
     allowing older messages to be cached or dropped when the context
     window fills up.
+
+    The default policy (``cache="auto"`` on AnthropicBot). Subclasses set
+    another policy; ``CACHE_CONTROLLERS`` maps each policy name to its class.
     """
+
+    cache_tools = True  # mark the last tool definition as a cache breakpoint
 
     def find_cache_control_positions(self, messages: List[Dict[str, Any]]) -> List[int]:
         """Find positions of all cache control directives in the message history.
@@ -1057,3 +1073,42 @@ class CacheController:
                     for pos in cache_control_positions[2:]:
                         self.remove_cache_control_at_position(messages, pos)
         return messages
+
+
+class NoCacheController(CacheController):
+    """Sends no cache breakpoints: the ``cache="off"`` policy.
+
+    For prompts sent once, where a cache write (1.25x input price) is never
+    read back. Breakpoints already in the messages are removed, and tools are
+    left unmarked.
+    """
+
+    cache_tools = False
+
+    def manage_cache_controls(self, messages: List[Dict[str, Any]], threshold: float = 5.0) -> List[Dict[str, Any]]:
+        """Return the messages with every cache_control directive removed.
+
+        Args:
+            messages: List of messages to send
+            threshold: Unused; kept for the CacheController signature
+
+        Returns:
+            The same list, with no cache_control on any content block
+        """
+        for msg in messages:
+            content = msg.get("content")
+            if isinstance(content, list):
+                for item in content:
+                    if isinstance(item, dict):
+                        item.pop("cache_control", None)
+            elif isinstance(content, dict):
+                content.pop("cache_control", None)
+        return messages
+
+
+CACHE_CONTROLLERS: Dict[str, type] = {"auto": CacheController, "off": NoCacheController}
+
+
+def cache_controller_for(bot: Any) -> CacheController:
+    """The cache controller for a bot's ``cache`` policy ("auto" when unset, e.g. older saves)."""
+    return CACHE_CONTROLLERS.get(getattr(bot, "cache", "auto"), CacheController)()
