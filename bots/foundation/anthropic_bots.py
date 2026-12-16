@@ -1079,8 +1079,9 @@ class NoCacheController(CacheController):
     """Sends no cache breakpoints: the ``cache="off"`` policy.
 
     For prompts sent once, where a cache write (1.25x input price) is never
-    read back. Breakpoints already in the messages are removed, and tools are
-    left unmarked.
+    read back. Breakpoints already in the messages are removed, including those
+    on blocks nested in a tool_result's content, and tools are left unmarked.
+    Tool input data (a tool_use block's "input") is never touched.
     """
 
     cache_tools = False
@@ -1101,9 +1102,22 @@ class NoCacheController(CacheController):
                 for item in content:
                     if isinstance(item, dict):
                         item.pop("cache_control", None)
+                        self._strip_tool_result_content(item)
             elif isinstance(content, dict):
                 content.pop("cache_control", None)
+                self._strip_tool_result_content(content)
         return messages
+
+    @staticmethod
+    def _strip_tool_result_content(block: Dict[str, Any]) -> None:
+        """Remove cache_control from the blocks in a tool_result's content list."""
+        if block.get("type") != "tool_result":
+            return
+        nested = block.get("content")
+        if isinstance(nested, list):
+            for sub in nested:
+                if isinstance(sub, dict):
+                    sub.pop("cache_control", None)
 
 
 CACHE_CONTROLLERS: Dict[str, type] = {"auto": CacheController, "off": NoCacheController}
