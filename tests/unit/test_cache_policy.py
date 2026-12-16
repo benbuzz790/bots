@@ -113,3 +113,30 @@ def test_no_cache_controller_strips_existing_breakpoints():
         {"role": "user", "content": "plain"},
     ]
     assert not _has_cache_control(NoCacheController().manage_cache_controls(messages))
+
+
+def test_no_cache_controller_strips_tool_result_content_but_not_tool_input():
+    marker = {"type": "ephemeral"}
+    tool_use = {"type": "tool_use", "id": "t1", "name": "f", "input": {"cache_control": "user data"}}
+    result_block = {"type": "text", "text": "out", "cache_control": dict(marker)}
+    plain_block = {"type": "text", "text": "plain"}
+    messages = [
+        {"role": "assistant", "content": [tool_use]},
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [result_block, plain_block]}],
+        },
+        {
+            "role": "user",
+            "content": {
+                "type": "tool_result",
+                "tool_use_id": "t2",
+                "content": [{"type": "text", "text": "x", "cache_control": dict(marker)}],
+            },
+        },
+    ]
+    out = NoCacheController().manage_cache_controls(messages)
+    assert "cache_control" not in out[1]["content"][0]["content"][0]
+    assert out[1]["content"][0]["content"][1] == {"type": "text", "text": "plain"}
+    assert "cache_control" not in out[2]["content"]["content"][0]
+    assert out[0]["content"][0]["input"] == {"cache_control": "user data"}
