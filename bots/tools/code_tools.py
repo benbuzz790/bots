@@ -113,6 +113,8 @@ def view_dir(start_path: str = ".", output_file=None, target_extensions: str = "
         max_lines = int(max_lines)
     extensions_list = [ext.strip().strip("'\"") for ext in target_extensions.strip("[]").split(",")]
     extensions_list = ["." + ext if not ext.startswith(".") else ext for ext in extensions_list]
+    # Match extensions without regard to case, so README.MD counts as .md (#243)
+    extensions = tuple(ext.lower() for ext in extensions_list)
     # First pass: collect all directory entries with their levels and paths
     dir_entries = []
     max_level = 0
@@ -128,7 +130,7 @@ def view_dir(start_path: str = ".", output_file=None, target_extensions: str = "
             continue
         has_relevant_files = False
         for _, _, fs in os.walk(root):
-            if any((f.endswith(tuple(extensions_list)) for f in fs)):
+            if any((f.lower().endswith(extensions) for f in fs)):
                 has_relevant_files = True
                 break
         if has_relevant_files:
@@ -136,7 +138,7 @@ def view_dir(start_path: str = ".", output_file=None, target_extensions: str = "
             max_level = max(max_level, level)
             subindent = "    " * (level + 1)
             for file in files:
-                if file.endswith(tuple(extensions_list)):
+                if file.lower().endswith(extensions):
                     dir_entries.append((level + 1, f"{subindent}{file}", os.path.join(root, file)))
                     max_level = max(max_level, level + 1)
     # Second pass: apply length limiting by progressively removing deeper levels
