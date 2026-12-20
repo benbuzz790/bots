@@ -331,7 +331,7 @@ The library has no special support for this game. `prompt_while` runs its normal
 
 ## The CLI
 
-The CLI is an interactive terminal session with a bot. The bot starts with tools to edit code, run commands and manage its own context.
+The CLI is an interactive terminal session with a bot. The bot starts with tools to edit code, run commands and manage its own context. A new bot's system prompt records the date it was created, as `Instantiation date: YYYY-MM-DD`. The line is not updated later, so a loaded bot keeps the date it was created.
 
 ```bash
 python -m bots.dev

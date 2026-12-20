@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- A new CLI bot's system prompt records the date it was created, as `Instantiation date: YYYY-MM-DD`. It is set once and not updated, so the prompt cache keeps working (#244).
+- `view_dir` matches file extensions without regard to case, so `README.MD` counts as `md` (#243).
 - `AnthropicBot` takes `thinking` and `effort` (sent as `output_config.effort`), left out of the request when unset and saved with the bot. Thinking blocks in a reply are now sent back on the next request (#275).
 - Moved the piano synthesizer and the `@lazy` decorators out to separate repositories; `@lazy` now lives in `lazy-impl` (#264).
 - Refactored `meta_tools`: simpler `message_bot`, and `initialize_file_bot` takes a model choice (#267).
