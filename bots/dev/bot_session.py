@@ -5,6 +5,7 @@ session management, and bot lifecycle internally. Designed to be used both by
 the CLI and programmatically by plugins like obsidian-vault-agent.
 """
 
+import datetime
 from typing import Callable, List, Optional
 
 # Import all the handlers and context from CLI
@@ -23,6 +24,15 @@ from bots.flows import functional_prompts as fp
 from bots.foundation.anthropic_bots import AnthropicBot
 from bots.foundation.base import Bot, Engines
 from bots.utils.interrupt_handler import run_interruptible
+
+INSTANTIATION_DATE_PREFIX = "Instantiation date:"
+
+
+def add_instantiation_date(bot: Bot, today: Optional[datetime.date] = None) -> None:
+    if INSTANTIATION_DATE_PREFIX in (bot.system_message or ""):
+        return
+    line = f"{INSTANTIATION_DATE_PREFIX} {(today or datetime.date.today()).isoformat()}"
+    bot.set_system_message(f"{bot.system_message}\n{line}" if bot.system_message else line)
 
 
 def make_bot_interruptible(bot: Bot) -> None:
@@ -391,6 +401,7 @@ class BotSession:
             temperature=self.context.config.temperature,
         )
         self.context.bot_instance = bot
+        add_instantiation_date(bot)
 
         # Import and add tools
         from bots.tools.code_tools import view, view_dir
