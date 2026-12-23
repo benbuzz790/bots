@@ -29,6 +29,18 @@ INSTANTIATION_DATE_PREFIX = "Instantiation date:"
 
 
 def add_instantiation_date(bot: Bot, today: Optional[datetime.date] = None) -> None:
+    """Add the instantiation date to the system message of a bot.
+
+    Append a line that starts with "Instantiation date:" and has an ISO 8601 date
+    (YYYY-MM-DD). If the system message is empty or not set, the line becomes the system
+    message. If not, the line goes on a new line after the existing text. If the system
+    message already has "Instantiation date:", the function does not change the bot.
+
+    Args:
+        bot: The bot to change. The function calls its set_system_message method to
+            update the system message.
+        today: The date to write in the line. The default is the current local date.
+    """
     if INSTANTIATION_DATE_PREFIX in (bot.system_message or ""):
         return
     line = f"{INSTANTIATION_DATE_PREFIX} {(today or datetime.date.today()).isoformat()}"

@@ -52,4 +52,9 @@ def test_new_cli_bot_gets_the_line(monkeypatch):
     session._initialize_new_bot()
     line = f"Instantiation date: {datetime.date.today().isoformat()}"
     assert session.bot.system_message == line
+    # Send a prompt with only the API call stubbed, so the check covers what respond stores
+    monkeypatch.setattr(AnthropicBot, "_cvsn_respond", lambda self: ("ok", self.conversation))
+    session.bot.respond("hello")
+    assert session.bot.conversation.role == "user"
+    assert session.bot.conversation.content == "hello"
     assert line not in str(session.bot.conversation._root_dict())

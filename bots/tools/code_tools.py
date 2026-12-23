@@ -89,6 +89,28 @@ def view(
 
 @toolify()
 def view_dir(start_path: str = ".", output_file=None, target_extensions: str = "['py', 'txt', 'md']", max_lines: int = 500):
+    """List the directory tree for files that have chosen extensions.
+
+    Show only directories that contain a matching file at any depth. Extensions are
+    matched without regard to case. If the listing is longer than max_lines, the function
+    removes the deepest levels until it fits and puts "..." under each directory that
+    has hidden entries. If it still does not fit, a short "Project too large" message is
+    returned instead. A directory that is a virtual environment is listed, but its
+    contents are not.
+
+    Args:
+        start_path: Root directory to scan. The default is the current directory.
+        output_file: Path of a file to also write the listing to. An existing file is
+            overwritten. By default, no file is written.
+        target_extensions: String that holds a list of file extensions, for example
+            "['py', 'txt']". A leading dot is optional. The default is "['py', 'txt',
+            'md']".
+        max_lines: Maximum number of lines in the listing. Use a positive integer. The
+            default is 500.
+
+    Returns:
+        The directory tree as text, with four spaces of indentation for each level.
+    """
     if max_lines:
         max_lines = int(max_lines)
     extensions_list = [ext.strip().strip("'\"") for ext in target_extensions.strip("[]").split(",")]
