@@ -117,6 +117,19 @@ def _add_thinking_and_effort(create_dict: Dict[str, Any], thinking: Optional[Dic
         create_dict["output_config"] = output_config
 
 
+def _dropping_mismatched_thinking(create_dict: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The same request, asking the API to drop thinking blocks whose earlier context changed.
+
+    Returns None if thinking is off, because the API rejects the setting then.
+    """
+    thinking = dict(create_dict.get("thinking") or {"type": "adaptive"})
+    if thinking.get("type") not in ("adaptive", "enabled"):
+        return None
+    thinking["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
+    headers = {**(create_dict.get("extra_headers") or {}), "anthropic-beta": "thinking-binding-controls-2026-08-01"}
+    return {**create_dict, "thinking": thinking, "extra_headers": headers}
+
+
 def _block_to_dict(block: Any) -> Dict[str, Any]:
     """A response content block as a JSON-safe dict, with every field the API returned."""
     if hasattr(block, "model_dump"):
@@ -365,6 +378,29 @@ class AnthropicMailbox(Mailbox):
         super().__init__()
         self.last_message: Optional[Dict[str, Any]] = None
         self.client: Optional[anthropic.Anthropic] = None
+        self._drop_mismatched_thinking = False
+
+    def _create_message(self, create_dict: Dict[str, Any]) -> Any:
+        """Send a request, recovering if the API rejects thinking blocks after an edit.
+
+        A thinking block is valid only while the system prompt, tools and messages before it
+        stay the same. Bots change those on purpose (remove_context, add_tools,
+        set_system_message), and from Claude 5.6 the API answers with a 400. The request is
+        then sent once more with the invalid blocks dropped, as are this mailbox's later ones.
+        """
+        if self._drop_mismatched_thinking:
+            create_dict = _dropping_mismatched_thinking(create_dict) or create_dict
+        try:
+            return self.client.messages.create(**create_dict)
+        except anthropic.BadRequestError as e:
+            if self._drop_mismatched_thinking or "bound to a different conversation" not in str(e):
+                raise
+            retry_dict = _dropping_mismatched_thinking(create_dict)
+            if retry_dict is None:
+                raise
+            logger.warning("Earlier turns changed; resending without the thinking blocks that no longer match")
+            self._drop_mismatched_thinking = True
+            return self.client.messages.create(**retry_dict)
 
     def send_message(
         self,
@@ -472,7 +508,7 @@ class AnthropicMailbox(Mailbox):
                         span.add_event("api.call.attempt", {"attempt": attempt + 1})
 
                     api_start_time = time.time()
-                    response = self.client.messages.create(**create_dict)
+                    response = self._create_message(create_dict)
 
                     # Capture token usage and cost
                     if span and hasattr(response, "usage"):
