@@ -205,6 +205,25 @@ def test_custom_ids(batches):
             submit_batch([BatchRequest(bot, "a", custom_id=bad)])
 
 
+def test_generated_custom_ids_stay_within_the_limit(batches):
+    bot = _make_bot()
+    given = ["request-0" + "-x" * k for k in range(28)] + ["request-0-1"]
+    submit_batch([BatchRequest(bot, "a")] + [BatchRequest(bot, "b", custom_id=custom_id) for custom_id in given])
+    ids = [item["custom_id"] for item in batches.created[0]]
+    assert len(set(ids)) == 30 and max(map(len, ids)) <= 64
+
+
+def test_a_bot_without_a_key_counts_as_using_the_environment_key(batches, monkeypatch):
+    explicit, keyless = _make_bot(), _make_bot()
+    keyless.api_key = None
+    requests = [BatchRequest(explicit, "a"), BatchRequest(keyless, "b")]
+    submit_batch(requests)  # both are "test-key"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "environment-key")
+    with pytest.raises(ValueError, match="different API keys"):
+        submit_batch(requests)
+    assert len(batches.created) == 1
+
+
 def test_bad_submissions_are_refused_before_anything_is_sent(batches):
     bot = _make_bot()
     other = AnthropicBot(api_key="other-key", model_engine=Engines("claude-opus-5-5"), autosave=False)
@@ -268,6 +287,16 @@ def test_partly_submitted_job_is_handed_back(batches, monkeypatch):
     assert [result.text for result in caught.value.job.wait().results()] == ["re: a"]
 
 
+def test_interrupted_submission_hands_over_the_accepted_batches(batches, monkeypatch, caplog):
+    monkeypatch.setattr(batch, "MAX_BATCH_REQUESTS", 1)
+    batches.create_errors = [None, KeyboardInterrupt()]
+    bot = _make_bot()
+    with pytest.raises(KeyboardInterrupt) as caught:
+        submit_batch([BatchRequest(bot, "a"), BatchRequest(bot, "b")])
+    assert caught.value.job.batch_ids == ["msgbatch_0"]
+    assert any(r.levelname == "ERROR" and "msgbatch_0" in r.getMessage() for r in caplog.records)
+
+
 # --- Waiting, results, resuming ---
 
 
@@ -309,6 +338,18 @@ def test_wait_polls_through_transient_errors_and_times_out(batches):
     batches.retrieve_errors = [_status_error(anthropic.AuthenticationError, 401)]
     with pytest.raises(anthropic.AuthenticationError):
         late.wait()
+
+
+def test_wait_timeout_limits_each_status_request(client, batches):
+    job = submit_batch([BatchRequest(_make_bot(), "a")])
+    client.with_options.reset_mock()
+    batches.polls_until_done = 1
+    job.wait()
+    client.with_options.assert_not_called()  # no timeout: the client's own settings
+    late = submit_batch([BatchRequest(_make_bot(), "a")])
+    late.wait(timeout=5)
+    options = client.with_options.call_args.kwargs
+    assert options["max_retries"] == 0 and 1 <= options["timeout"] <= 5
 
 
 def test_results_download_restarts_after_a_dropped_connection(batches, monkeypatch):
@@ -408,6 +449,53 @@ def test_batch_branch_runs_tools_and_reports_metrics_and_callbacks(client, batch
     bot.conversation = node
     bot.respond("Continue")
     assert client.messages.create.call_args.kwargs["messages"][-1]["content"][0]["type"] == "tool_result"
+
+
+def test_batch_branch_calls_back_for_each_branch_that_succeeded(batches):
+    calls = []
+
+    def callback(responses, nodes):
+        calls.append((responses, nodes))
+        raise ValueError("a failing callback must not lose the branch")
+
+    batches.reply = lambda params: (
+        _errored() if params["messages"][-1]["content"][-1]["text"] == "bad" else _succeeded("done")
+    )
+    responses, nodes = batch_branch(_make_bot(), ["one", "bad", "two"], callback=callback)
+    assert responses == ["done", None, "done"]
+    assert calls == [(["done"], [nodes[0]]), (["done"], [nodes[2]])]
+
+
+def test_batch_branch_refuses_unknown_options_before_paying(batches):
+    with pytest.raises(TypeError):
+        batch_branch(_make_bot(), ["one"], polling=1)
+    assert batches.created == []
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), _status_error(anthropic.AuthenticationError, 401)])
+def test_batch_branch_hands_over_the_job_when_it_stops_waiting(batches, error):
+    batches.retrieve_errors = [error]
+    with pytest.raises(type(error)) as caught:
+        batch_branch(_make_bot(), ["one"])
+    assert [result.text for result in caught.value.job.wait().results()] == ["re: one"]
+
+
+def test_batch_branch_links_the_first_exchange_when_a_tool_makes_the_bot_respond(client, batches):
+    def ask_again(_bot=None) -> str:
+        """Make the bot respond to another prompt."""
+        return _bot.respond("nested")
+
+    bot = _make_bot()
+    bot.add_tools(ask_again)
+    start = bot.conversation
+    call = {"type": "tool_use", "id": "t1", "name": "ask_again", "input": {}}
+    batches.reply = lambda params: _succeeded([{"type": "text", "text": "first"}, call], stop_reason="tool_use")
+    client.messages.create.return_value = Message.model_validate(_message("nested reply"))
+    (response,), (node,) = batch_branch(bot, ["go"])
+    assert client.messages.create.call_count == 1  # the tool did respond
+    assert response == node.content == "first"
+    assert [reply.content for reply in start.replies] == ["go"]
+    assert node.parent is start.replies[0] and node.parent.parent is start
 
 
 def test_results_list_tool_calls_without_running_them(batches):

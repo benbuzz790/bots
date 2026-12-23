@@ -121,22 +121,29 @@ from bots.flows.batch import batch_branch
 responses, nodes = batch_branch(bot, [f"Review {path}." for path in paths], poll=60)
 ```
 
-Tools run once per branch when the replies arrive, as in `par_branch`. Their results are stored on the branch but not sent back to the model.
+Tools run once per branch when the replies arrive, as in `par_branch`. Their results are stored on the branch but not sent back to the model. If `batch_branch` stops early, for example at its `timeout` or on Ctrl+C, the batch keeps running: the exception's `job` attribute is the `BatchJob`, to save, wait on or cancel.
 
 For a large job, don't tie the results to one running process. Submit it, save the job, and collect it later:
 
 ```python
+import json
 from bots.flows.batch import BatchJob, BatchRequest, submit_batch
 
+# A custom_id can hold only letters, digits, "_" and "-", so keep the file names apart.
+names = {f"diff-{i}": name for i, name in enumerate(diffs)}
 job = submit_batch([
-    BatchRequest(bot, f"Which parts does this change make wrong?\n{diff}", custom_id=name, cache_prefix=handbook)
-    for name, diff in diffs.items()
+    BatchRequest(bot, f"Which parts does this change make wrong?\n{diffs[name]}", custom_id=custom_id, cache_prefix=handbook)
+    for custom_id, name in names.items()
 ])
 job.save("reviews.json")
+with open("names.json", "w") as f:
+    json.dump(names, f)
 
 # Later, in any process with the same API key:
+with open("names.json") as f:
+    names = json.load(f)
 for result in BatchJob.load("reviews.json").wait().results():
-    print(result.custom_id, result.error or result.text, result.cost)
+    print(names[result.custom_id], result.error or result.text, result.cost)
 ```
 
 `results()` returns one entry per request, in the order you sent them, including those that failed. It doesn't run tools: `result.tool_calls` lists what the model asked for. The saved file doesn't hold your API key.

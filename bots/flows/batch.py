@@ -30,7 +30,15 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 import anthropic
 
-from bots.flows.functional_prompts import Prompt, Response, ResponseNode, _cleanup_temp_copy, _load_temp_copy, _save_temp_copy
+from bots.flows.functional_prompts import (
+    Prompt,
+    Response,
+    ResponseNode,
+    _call_branch_callback,
+    _cleanup_temp_copy,
+    _load_temp_copy,
+    _save_temp_copy,
+)
 from bots.foundation.anthropic_bots import AnthropicBot, AnthropicMailbox, _is_transient_api_error, _usage_cost
 
 logger = logging.getLogger(__name__)
@@ -45,6 +53,7 @@ _CUSTOM_ID = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 _COUNT_KEYS = ("processing", "succeeded", "errored", "canceled", "expired")
 _MAX_ATTEMPTS = 5  # for one submission or one results download
 _MAX_FAILED_POLLS = 10  # in a row, before wait() gives up
+_MIN_STATUS_TIMEOUT = 1.0  # seconds a status check gets when wait()'s own timeout is nearly up
 _JOB_FILE_VERSION = 1
 
 T = TypeVar("T")
@@ -163,11 +172,19 @@ class BatchJob:
                 request counts over all batches, and "done", True once every batch has ended.
                 The API keeps all counts except "processing" at zero until a batch ends.
         """
+        return self._status()
+
+    def _status(self, deadline: Optional[float] = None) -> Dict[str, Any]:
+        """status(), with each request cut off at deadline (a time.monotonic() value) if given."""
         totals: Dict[str, Any] = dict.fromkeys(_COUNT_KEYS, 0)
         for batch_id in self.batch_ids:
             counts = self._ended.get(batch_id)
             if counts is None:
-                batch = self._get_client().messages.batches.retrieve(batch_id)
+                client = self._get_client()
+                if deadline is not None:
+                    remaining = max(deadline - time.monotonic(), _MIN_STATUS_TIMEOUT)
+                    client = client.with_options(max_retries=0, timeout=remaining)
+                batch = client.messages.batches.retrieve(batch_id)
                 counts = {key: getattr(batch.request_counts, key) for key in _COUNT_KEYS}
                 if batch.processing_status == "ended":
                     self._ended[batch_id] = counts
@@ -182,7 +199,8 @@ class BatchJob:
         Args:
             poll: Seconds between status checks
             timeout: Give up after this many seconds (default: None, wait until the API ends
-                the batches, 24 hours at most)
+                the batches, 24 hours at most). The status is always checked at least once,
+                so 0 means "check now".
 
         Raises:
             TimeoutError: If timeout passes first. The batches keep running.
@@ -191,7 +209,7 @@ class BatchJob:
         failures = 0
         while True:
             try:
-                if self.status()["done"]:
+                if self._status(deadline)["done"]:
                     return self
                 failures = 0
             except Exception as e:
@@ -287,6 +305,14 @@ def submit_batch(requests: List[BatchRequest], api_key: Optional[str] = None) ->
                 f"{', '.join(job.batch_ids)} ({e})",
                 job,
             ) from e
+        except BaseException as e:
+            job = BatchJob(entries, api_key=api_key)
+            _attach_job(e, job)
+            logger.error(
+                "Batch submission interrupted. Already running: %s. The batch being sent may exist too.",
+                ", ".join(job.batch_ids) or "none",
+            )
+            raise
         logger.info("Submitted batch %s with %d requests", batch.id, len(chunk))
         entries.extend(
             {"custom_id": item["custom_id"], "model": item["params"]["model"], "batch_id": batch.id} for item in chunk
@@ -294,7 +320,13 @@ def submit_batch(requests: List[BatchRequest], api_key: Optional[str] = None) ->
     return BatchJob(entries, api_key=api_key)
 
 
-def batch_branch(bot: AnthropicBot, prompts: List[Prompt], **wait_options: Any) -> Tuple[List[Response], List[ResponseNode]]:
+def batch_branch(
+    bot: AnthropicBot,
+    prompts: List[Prompt],
+    callback: Optional[Callable[[List[Response], List[ResponseNode]], None]] = None,
+    poll: float = 30.0,
+    timeout: Optional[float] = None,
+) -> Tuple[List[Response], List[ResponseNode]]:
     """Branch once per prompt, like par_branch, through one batch at half the price.
 
     Blocks until the batch ends, usually within an hour. Each reply is then added to the
@@ -308,11 +340,18 @@ def batch_branch(bot: AnthropicBot, prompts: List[Prompt], **wait_options: Any) 
     Args:
         bot: The bot to branch from
         prompts: One prompt per branch
-        **wait_options: ``poll`` and ``timeout`` for BatchJob.wait
+        callback: Called as callback([response], [node]) after each branch that succeeded
+        poll: Seconds between status checks
+        timeout: Give up after this many seconds (default: None, wait until the batch ends)
 
     Returns:
         Tuple[List[Response], List[ResponseNode]]: Responses and response nodes, one per
             prompt. A branch that failed is None in both lists.
+
+    Raises:
+        TimeoutError: If timeout passes first. This and any other exception raised after the
+            batch was accepted, Ctrl+C included, carries the BatchJob as its ``job``
+            attribute: save it, wait on it or cancel it, because the batch is still billed.
 
     Example:
         >>> responses, nodes = batch_branch(bot, ["Review a.py", "Review b.py"], poll=60)
@@ -330,23 +369,31 @@ def batch_branch(bot: AnthropicBot, prompts: List[Prompt], **wait_options: Any) 
         temp_file = _save_temp_copy(bot)
         job = submit_batch([BatchRequest(bot, prompt) for prompt in prompts])
         try:
-            results = job.wait(**wait_options).results()
-        except BaseException:
+            results = job.wait(poll=poll, timeout=timeout).results()
+        except BaseException as e:
+            _attach_job(e, job)
             logger.warning("batch_branch stopped waiting; still running or uncollected: %s", ", ".join(job.batch_ids))
             raise
         for index, (prompt, result) in enumerate(zip(prompts, results)):
             try:
                 branch_bot = _load_temp_copy(temp_file, bot)
                 branch_bot.api_key = bot.api_key
-                branch_bot.mailbox = _BatchReplyMailbox(result)
+                mailbox = branch_bot.mailbox = _BatchReplyMailbox(result)
                 response = branch_bot.respond(prompt)
             except Exception:
                 logger.exception("batch_branch: branch %d failed", index)
                 continue
-            node = branch_bot.conversation
-            node.parent.parent = original_conversation
-            original_conversation.replies.append(node.parent)
+            # Not branch_bot.conversation: a tool that made the bot respond has moved it on.
+            prompt_node = mailbox.prompt_node
+            node = prompt_node.replies[0] if prompt_node.replies else branch_bot.conversation
+            prompt_node.parent = original_conversation
+            original_conversation.replies.append(prompt_node)
             responses[index], nodes[index] = response, node
+            if callback:
+                try:
+                    _call_branch_callback(callback, branch_bot, [response], [node])
+                except Exception:
+                    logger.warning("batch_branch: callback failed", exc_info=True)
     finally:
         _cleanup_temp_copy(bot, temp_file, original_filename, original_autosave)
     return responses, nodes
@@ -358,15 +405,25 @@ class _BatchReplyMailbox(AnthropicMailbox):
     def __init__(self, result: BatchResult):
         super().__init__()
         self._result = result
+        self.prompt_node: Any = None  # the node holding the batch prompt, once it is "sent"
 
     def send_message(self, bot: AnthropicBot, *args: Any, **kwargs: Any) -> Any:
         # Before anything else: a tool in this reply may copy the bot or make it respond.
         bot.mailbox = AnthropicMailbox()
+        self.prompt_node = bot.conversation
         if self._result.error is not None:
             raise RuntimeError(f"Batch request {self._result.error}")
         self._record_usage(bot, self._result.message, is_batch=True)
         # process_response may edit the content list; leave the result as it was.
         return copy.deepcopy(self._result.message)
+
+
+def _attach_job(error: BaseException, job: BatchJob) -> None:
+    """Set error.job, so that whoever catches it can still collect or cancel the batches."""
+    try:
+        error.job = job  # type: ignore[attr-defined]
+    except AttributeError:  # an exception class with __slots__
+        pass
 
 
 def _assign_custom_ids(requests: List[BatchRequest]) -> List[str]:
@@ -384,16 +441,19 @@ def _assign_custom_ids(requests: List[BatchRequest]) -> List[str]:
         custom_id = request.custom_id
         if custom_id is None:
             custom_id = f"request-{index}"
+            suffix = 0
             while custom_id in taken:
-                custom_id += "-x"
+                suffix += 1
+                custom_id = f"request-{index}-{suffix}"
             taken.add(custom_id)
         custom_ids.append(custom_id)
     return custom_ids
 
 
 def _shared_api_key(requests: List[BatchRequest]) -> Optional[str]:
-    """The one API key the bots hold, or None. A batch belongs to a single key's workspace."""
-    keys = {key for key in (getattr(request.bot, "api_key", None) for request in requests) if key}
+    """The one API key the bots would use, or None. A batch belongs to a single key's workspace."""
+    default = os.getenv("ANTHROPIC_API_KEY")
+    keys = {key for key in (getattr(request.bot, "api_key", None) or default for request in requests) if key}
     if len(keys) > 1:
         raise ValueError("The bots have different API keys; pass api_key to say which one to use")
     return keys.pop() if keys else None
