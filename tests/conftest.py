@@ -103,6 +103,8 @@ OFFLINE_ANTHROPIC_MODELS = [
     ("claude-sonnet-5-5", "2026-09-28"),
     ("claude-opus-5", "2026-07-24"),
     ("claude-opus-5-5", "2026-09-21"),
+    ("claude-sonnet-5-6", "2026-12-21"),
+    ("claude-opus-5-6", "2026-12-21"),
 ]
 
 

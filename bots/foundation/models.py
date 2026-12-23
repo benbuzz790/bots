@@ -209,6 +209,8 @@ class Model(str, Enum):
     )
     CLAUDE55_SONNET = _spec("claude-sonnet-5-5", "anthropic", 2, 128_000, 2.00, 10.00, supports_temperature=False)
     CLAUDE55_OPUS = _spec("claude-opus-5-5", "anthropic", 3, 128_000, 4.00, 20.00, supports_temperature=False)
+    CLAUDE56_SONNET = _spec("claude-sonnet-5-6", "anthropic", 2, 128_000, 2.00, 10.00, supports_temperature=False)
+    CLAUDE56_OPUS = _spec("claude-opus-5-6", "anthropic", 3, 128_000, 4.00, 20.00, supports_temperature=False)
     CLAUDE35_HAIKU_LATEST = _spec(
         "claude-3-5-haiku-latest",
         "anthropic",
