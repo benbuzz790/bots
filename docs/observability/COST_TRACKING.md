@@ -114,8 +114,8 @@ All prices are USD per 1 million tokens.
 | Model | Input | Output |
 |-------|-------|--------|
 | claude-haiku-5-5 | $0.10 ($0.50 above 100K) | $0.50 ($2.50 above 100K) |
-| claude-sonnet-5-5 | $2.00 | $10.00 |
-| claude-opus-5-5 | $4.00 | $20.00 |
+| claude-sonnet-5-6, claude-sonnet-5-5 | $2.00 | $10.00 |
+| claude-opus-5-6, claude-opus-5-5 | $4.00 | $20.00 |
 | claude-sonnet-5 | $2.00 | $10.00 |
 | claude-opus-5 | $5.00 | $25.00 |
 | claude-opus-4-8, claude-opus-4-7, claude-opus-4-6 | $5.00 | $25.00 |
@@ -415,8 +415,8 @@ All these queries can be visualized in Grafana. See [DASHBOARDS.md](DASHBOARDS.m
 | gpt-4o-mini | $0.45 | Simple tasks, cost-sensitive |
 | claude-haiku-5-5 | $0.35 with prompts up to 100K tokens; $1.75 above | Simple tasks, high volume |
 | gpt-4.1 | $6.00 | General purpose |
-| claude-sonnet-5-5 | $7.00 | Balanced performance |
-| claude-opus-5-5 | $14.00 | Complex reasoning |
+| claude-sonnet-5-6 | $7.00 | Balanced performance |
+| claude-opus-5-6 | $14.00 | Complex reasoning |
 
 With Haiku 5.5, keep each prompt under 100,000 tokens where you can. A prompt above the threshold costs five times as much per token.
 
