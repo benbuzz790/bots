@@ -59,6 +59,20 @@ def test_mismatch_is_resent_with_blocks_dropped_and_stays_on(client):
     assert bot.thinking == {"type": "adaptive", "display": "summarized"}
 
 
+def test_recovery_does_not_follow_a_switch_to_another_model(client):
+    client.messages.create.side_effect = [_bad_request(MISMATCH)] + [_reply() for _ in range(3)]
+    bot = _bot()
+    bot.respond("one")
+    bot.model_engine = Model.CLAUDE46_SONNET
+    bot.respond("two")
+    bot.model_engine = Model.CLAUDE56_SONNET
+    bot.respond("three")
+
+    other_model, back_again = [call.kwargs for call in client.messages.create.call_args_list[-2:]]
+    assert "thinking" not in other_model and "extra_headers" not in other_model
+    assert "block_binding" in back_again["thinking"]
+
+
 def test_other_bad_requests_are_raised_once(client):
     client.messages.create.side_effect = _bad_request("max_tokens: too large")
     with pytest.raises(anthropic.BadRequestError):
@@ -80,4 +94,4 @@ def test_edited_system_prompt_works_live():
     assert any(b.get("type") == "thinking" for b in bot.conversation.thinking_blocks or []), "no thinking to test with"
     bot.set_system_message("You are terse.")
     assert bot.respond("Reply with the word ready.")
-    assert bot.mailbox._drop_mismatched_thinking
+    assert "claude-sonnet-5-6" in bot.mailbox._drop_mismatched_thinking

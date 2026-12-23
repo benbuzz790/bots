@@ -31,7 +31,7 @@ import math
 import os
 import random
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import anthropic
 
@@ -378,7 +378,8 @@ class AnthropicMailbox(Mailbox):
         super().__init__()
         self.last_message: Optional[Dict[str, Any]] = None
         self.client: Optional[anthropic.Anthropic] = None
-        self._drop_mismatched_thinking = False
+        # Model IDs that rejected an edited conversation; see _create_message
+        self._drop_mismatched_thinking: Set[str] = set()
 
     def _create_message(self, create_dict: Dict[str, Any]) -> Any:
         """Send a request, recovering if the API rejects thinking blocks after an edit.
@@ -386,21 +387,24 @@ class AnthropicMailbox(Mailbox):
         A thinking block is valid only while the system prompt, tools and messages before it
         stay the same. Bots change those on purpose (remove_context, add_tools,
         set_system_message), and from Claude 5.6 the API answers with a 400. The request is
-        then sent once more with the invalid blocks dropped, as are this mailbox's later ones.
+        then sent once more with the invalid blocks dropped. If that works, this mailbox's later
+        requests to the same model drop them too.
         """
-        if self._drop_mismatched_thinking:
+        model = create_dict["model"]
+        if model in self._drop_mismatched_thinking:
             create_dict = _dropping_mismatched_thinking(create_dict) or create_dict
         try:
             return self.client.messages.create(**create_dict)
         except anthropic.BadRequestError as e:
-            if self._drop_mismatched_thinking or "bound to a different conversation" not in str(e):
+            if model in self._drop_mismatched_thinking or "bound to a different conversation" not in str(e):
                 raise
             retry_dict = _dropping_mismatched_thinking(create_dict)
             if retry_dict is None:
                 raise
             logger.warning("Earlier turns changed; resending without the thinking blocks that no longer match")
-            self._drop_mismatched_thinking = True
-            return self.client.messages.create(**retry_dict)
+            response = self.client.messages.create(**retry_dict)
+            self._drop_mismatched_thinking.add(model)
+            return response
 
     def send_message(
         self,
