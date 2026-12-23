@@ -17,8 +17,22 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {m.value: m.get_info() for m in Mode
 PROVIDER_DISCOUNTS = {
     "anthropic": {
         "cache_discount": 0.90,  # 90% savings on cached tokens
+        # Newer models charge less for cache reads: 0.05x input for Opus and Sonnet 5.5 and 5.6,
+        # 0.025x for Fable and Mythos 5.1 and 5.2:
+        # platform.claude.com/docs/en/about-claude/pricing, Dec 2026.
+        "cache_discount_by_prefix": {
+            "claude-opus-5-5": 0.95,
+            "claude-opus-5-6": 0.95,
+            "claude-sonnet-5-5": 0.95,
+            "claude-sonnet-5-6": 0.95,
+            "claude-fable-5-1": 0.975,
+            "claude-fable-5-2": 0.975,
+            "claude-mythos-5-1": 0.975,
+            "claude-mythos-5-2": 0.975,
+        },
         "batch_discount": 0.50,  # 50% on both input and output
-        "cache_creation_premium": 1.25,  # 25% premium for cache creation
+        "cache_creation_premium": 1.25,  # 25% premium for cache creation (5-minute cache)
+        "cache_creation_1h_premium": 2.0,  # 1-hour cache writes cost twice the input price
     },
     "openai": {
         "cache_discount": 0.50,  # 50% savings on cached input tokens

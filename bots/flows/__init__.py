@@ -4,8 +4,9 @@ interactions:
 - Core operations (chain, branch, tree_of_thought) for sequential and
   parallel processing
 - Flow composition utilities for building complex behaviors
-The flows module consists of one main components:
+The flows module consists of two main components:
 - functional_prompts: Core operations and building blocks
+- batch: Many prompts through Anthropic's Message Batches API, at half price
 Example:
     >>> import bots.flows.functional_prompts as fp
     >>> responses, nodes = fp.chain(bot, [
@@ -20,6 +21,6 @@ Example:
     ... ])
 """
 
-from . import functional_prompts
+from . import batch, functional_prompts
 
-__all__ = ["functional_prompts"]
+__all__ = ["batch", "functional_prompts"]

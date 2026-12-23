@@ -219,6 +219,7 @@ A functional prompt returns two values: the responses, and the conversation node
 | `branch` | Start one branch per prompt from the current node. |
 | `branch_while` | Like `branch`, but each branch continues until its stop condition is true. |
 | `par_branch`, `par_branch_while` | The same as `branch` and `branch_while`, with the branches running at the same time. |
+| `batch_branch` (in `bots.flows.batch`) | The same as `branch`, through Anthropic's Message Batches API: half the price, usually done within an hour. |
 | `recombine` | Merge the results of several branches into one answer. |
 | `tree_of_thought` | Branch, work on each branch, then recombine. |
 | `broadcast_to_leaves` | Send one prompt to every leaf of the tree. |

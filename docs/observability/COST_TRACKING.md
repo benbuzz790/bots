@@ -53,7 +53,7 @@ cache_cost = (cache_read_tokens     / 1_000_000) * input_price * (1 - cache_disc
 
 | Provider | Cache read discount | Cache write premium | Example (input at $3.00 per 1M) |
 |----------|--------------------|---------------------|---------------------------------|
-| Anthropic | 90% | 1.25x | read $0.30, write $3.75 per 1M |
+| Anthropic | 90% (95% for Opus and Sonnet 5.5 and 5.6; 97.5% for Fable and Mythos 5.1 and 5.2) | 1.25x (2x for the 1-hour cache) | read $0.30, write $3.75 per 1M |
 | OpenAI | 50% | none | read $1.50 per 1M |
 | Google | 90% (75% for Gemini 2.0 and 1.5) | none | read $0.30 per 1M ($0.75 for Gemini 2.0 and 1.5) |
 
@@ -88,7 +88,11 @@ calculate_cost("anthropic", "claude-haiku-5-5", input_tokens=10_000, output_toke
 
 ### Batch API Discount
 
-`calculate_cost(..., is_batch=True)` halves the total. The bots do not use a batch API, so this applies only to costs that you calculate yourself.
+`calculate_cost(..., is_batch=True)` halves the total. `bots.flows.batch` uses it: `batch_branch` records the batch price in the bot's metrics, and each `BatchResult` has its own `cost`. `BatchJob.results()` does not record metrics, because a job can be read more than once.
+
+### 1-Hour Cache Writes
+
+Anthropic's 1-hour cache costs 2x the input price to write, and the default 5-minute cache 1.25x. Pass the 1-hour part of `cache_creation_tokens` as `cache_creation_1h_tokens`. Bots read the split from the API's response.
 
 ---
 
@@ -513,7 +517,7 @@ for task in tasks:
 
 ### Anthropic
 
-- Cache reads cost 10% of the input price; cache writes cost 125%.
+- Cache reads cost 10% of the input price for most models, 5% for Opus and Sonnet 5.5 and 5.6, and 2.5% for Fable and Mythos 5.1 and 5.2. Cache writes cost 125%, or 200% for the 1-hour cache.
 - Caching is automatic, and the recorded cost includes it.
 - Haiku 5.5 has a long-context tier above 100,000 prompt tokens.
 

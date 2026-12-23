@@ -111,6 +111,38 @@ responses, nodes = fp.par_branch_while(
 
 The parallel variants make a copy of the bot per branch for thread safety, then attach each branch's replies back to the original tree. They return the same nodes as the serial versions: `par_branch` returns each branch's response node, and `par_branch_while` returns each branch's final response node. A branch that fails comes back as `None` in the results rather than taking down the whole call. They're fast, but running many at once can hit your provider's rate limits, so scale the width to your quota.
 
+## batch_branch: many branches at half the price
+
+`batch_branch` does what `par_branch` does, but sends all the prompts to Anthropic as one Message Batch. A batch costs half as much, and the price is waiting: most finish within an hour, and one that hasn't finished after 24 hours expires. It works with Anthropic bots only, and lives in its own module:
+
+```python
+from bots.flows.batch import batch_branch
+
+responses, nodes = batch_branch(bot, [f"Review {path}." for path in paths], poll=60)
+```
+
+Tools run once per branch when the replies arrive, as in `par_branch`. Their results are stored on the branch but not sent back to the model.
+
+For a large job, don't tie the results to one running process. Submit it, save the job, and collect it later:
+
+```python
+from bots.flows.batch import BatchJob, BatchRequest, submit_batch
+
+job = submit_batch([
+    BatchRequest(bot, f"Which parts does this change make wrong?\n{diff}", custom_id=name, cache_prefix=handbook)
+    for name, diff in diffs.items()
+])
+job.save("reviews.json")
+
+# Later, in any process with the same API key:
+for result in BatchJob.load("reviews.json").wait().results():
+    print(result.custom_id, result.error or result.text, result.cost)
+```
+
+`results()` returns one entry per request, in the order you sent them, including those that failed. It doesn't run tools: `result.tool_calls` lists what the model asked for. The saved file doesn't hold your API key.
+
+`cache_prefix` is text that many requests share. It is sent before the prompt with a 1-hour cache breakpoint, so later requests can read it from the cache. Writing it costs twice the input price, and cache hits in a batch are not guaranteed, so use it only when several requests share the same long text.
+
 ## prompt_for: prompts built from data
 
 When you have a list of items and want one prompt each, `prompt_for` builds the prompts for you from a function. Set `should_branch=True` to run each one as its own independent branch (as `branch` does), or leave it `False` to run them in sequence in one conversation.
