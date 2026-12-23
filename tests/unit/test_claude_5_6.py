@@ -4,7 +4,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import anthropic
-import httpx
 import pytest
 
 from bots.foundation.anthropic_bots import AnthropicBot
@@ -14,8 +13,7 @@ MISMATCH = "messages.1.content.0: thinking block is bound to a different convers
 
 
 def _bad_request(message):
-    response = httpx.Response(400, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
-    return anthropic.BadRequestError(message, response=response, body=None)
+    return anthropic.BadRequestError(message, response=Mock(status_code=400, headers={}), body=None)
 
 
 def _reply():
