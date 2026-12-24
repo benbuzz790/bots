@@ -142,6 +142,7 @@ def calculate_cost(
     cache_creation_tokens: int = 0,
     cache_read_tokens: int = 0,
     is_batch: bool = False,
+    cache_creation_1h_tokens: int = 0,
 ) -> float:
     """Calculate the cost of an LLM API call in USD.
 
@@ -158,6 +159,8 @@ def calculate_cost(
         cache_creation_tokens: Number of tokens used to create cache (Anthropic prompt caching)
         cache_read_tokens: Number of tokens read from cache (Anthropic prompt caching)
         is_batch: Whether this is a batch API call (50% discount)
+        cache_creation_1h_tokens: The part of cache_creation_tokens written to Anthropic's 1-hour
+            cache, which costs more than the default 5-minute cache
 
     Returns:
         Total cost in USD
@@ -193,6 +196,7 @@ def calculate_cost(
     cached_tokens = max(0, cached_tokens)
     cache_creation_tokens = max(0, cache_creation_tokens)
     cache_read_tokens = max(0, cache_read_tokens)
+    cache_creation_1h_tokens = min(max(0, cache_creation_1h_tokens), cache_creation_tokens)
 
     # Handle deprecated cached_tokens parameter
     # Old API: input_tokens includes cached tokens, cached_tokens is the portion that's cached
@@ -242,7 +246,10 @@ def calculate_cost(
 
         if cache_creation_tokens > 0:
             # Cache writes cost input price times the provider's premium (1.0 if none)
-            cache_cost += (cache_creation_tokens / 1_000_000) * input_rate * cache_creation_premium
+            short_tokens = cache_creation_tokens - cache_creation_1h_tokens
+            cache_cost += (short_tokens / 1_000_000) * input_rate * cache_creation_premium
+            premium_1h = discounts.get("cache_creation_1h_premium", cache_creation_premium)
+            cache_cost += (cache_creation_1h_tokens / 1_000_000) * input_rate * premium_1h
 
         if cache_read_tokens > 0:
             # Cache reads pay only the part of the input price that isn't discounted

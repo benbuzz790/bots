@@ -137,6 +137,35 @@ def _block_to_dict(block: Any) -> Dict[str, Any]:
     return {key: value for key, value in vars(block).items() if value is not None}
 
 
+def _usage_cost(model: str, usage: Any, is_batch: bool = False) -> float:
+    """Dollars for one response's ``usage``, with 5-minute and 1-hour cache writes priced apart."""
+    cache_creation_1h = getattr(getattr(usage, "cache_creation", None), "ephemeral_1h_input_tokens", 0)
+    extra: Dict[str, Any] = {}
+    if isinstance(cache_creation_1h, int) and cache_creation_1h:
+        extra["cache_creation_1h_tokens"] = cache_creation_1h
+    if is_batch:
+        extra["is_batch"] = True
+    return calculate_cost(
+        provider="anthropic",
+        model=model,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cache_creation_tokens=getattr(usage, "cache_creation_input_tokens", 0) or 0,
+        cache_read_tokens=getattr(usage, "cache_read_input_tokens", 0) or 0,
+        **extra,
+    )
+
+
+def _insert_cache_prefix(messages: List[Dict[str, Any]], prefix: str) -> None:
+    """Put prefix before the last message's text, as a block with a 1-hour cache breakpoint."""
+    if not prefix.strip():
+        raise ValueError("cache_prefix must contain text")
+    content = messages[-1]["content"]
+    # Tool results must stay first in a user message, so the prefix goes after them.
+    position = next((i for i, block in enumerate(content) if block.get("type") == "text"), len(content))
+    content.insert(position, {"type": "text", "text": prefix, "cache_control": {"type": "ephemeral", "ttl": "1h"}})
+
+
 def _is_transient_api_error(error: BaseException) -> bool:
     """Return True for API errors that may succeed on retry.
 
@@ -406,6 +435,96 @@ class AnthropicMailbox(Mailbox):
             self._drop_mismatched_thinking.add(model)
             return response
 
+    def build_request(
+        self,
+        bot: "AnthropicBot",
+        conversation: Optional["AnthropicNode"] = None,
+        cache_prefix: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Build the Messages API request body for a bot, without sending it.
+
+        send_message() sends this body directly; bots.flows.batch puts the same body in a
+        Message Batch.
+
+        Args:
+            bot: The bot whose model, settings, tools and system message to use
+            conversation: The node to build the messages from (default: bot.conversation)
+            cache_prefix: Text to place before the last message's own text, as a separate
+                block that ends in a 1-hour cache breakpoint. It is then the only breakpoint
+                in the request, whatever the bot's cache policy is: it covers the tools, the
+                system message and the earlier messages too, and the API rejects a 5-minute
+                breakpoint before a 1-hour one.
+
+        Returns:
+            Dict[str, Any]: The keyword arguments for ``client.messages.create``
+        """
+        node = bot.conversation if conversation is None else conversation
+        tools: Optional[List[Dict[str, Any]]] = None
+        cc = cache_controller_for(bot) if cache_prefix is None else NoCacheController()
+        if bot.tool_handler and bot.tool_handler.tools:
+            tools = bot.tool_handler.tools
+
+            # Remove any existing cache_control from all tools to avoid duplicates
+            for tool in tools:
+                tool.pop("cache_control", None)
+
+            # Add cache_control to the last tool only
+            if cc.cache_tools:
+                tools[-1]["cache_control"] = {"type": "ephemeral"}
+
+        with bot_step(bot, "build_messages"):
+            messages = cc.manage_cache_controls(node._build_messages())
+        if cache_prefix is not None:
+            _insert_cache_prefix(messages, cache_prefix)
+
+        create_dict: Dict[str, Any] = {
+            "model": bot.model_engine.value,
+            "max_tokens": bot.max_tokens,
+            "messages": messages,
+        }
+
+        thinking = getattr(bot, "thinking", None)
+        thinking_on = thinking is not None and thinking.get("type") != "disabled"
+        # The API rejects a non-default temperature while thinking is on.
+        if bot.model_engine.supports_temperature and _sdk_accepts_temperature() and not thinking_on:
+            create_dict["temperature"] = bot.temperature
+
+        if bot.system_message:
+            create_dict["system"] = bot.system_message
+
+        if tools:
+            create_dict["tools"] = tools
+
+        _add_thinking_and_effort(create_dict, thinking, getattr(bot, "effort", None))
+        return create_dict
+
+    def _record_usage(self, bot: "AnthropicBot", response: Any, is_batch: bool = False) -> None:
+        """Record the tokens and cost of one response; a failure here only logs a warning."""
+        if not (METRICS_AVAILABLE and hasattr(response, "usage")):
+            return
+        try:
+            usage = response.usage
+            model = bot.model_engine.value
+            bot_id = _metrics_bot_id(bot)
+            # usage.input_tokens is the uncached part only. Consumers add
+            # cached_tokens on top (total = input + output + cached), so
+            # recording cache tokens in both would count them twice.
+            cached_tokens = (getattr(usage, "cache_creation_input_tokens", 0) or 0) + (
+                getattr(usage, "cache_read_input_tokens", 0) or 0
+            )
+            metrics.record_tokens(
+                usage.input_tokens,
+                usage.output_tokens,
+                provider="anthropic",
+                model=model,
+                cached_tokens=cached_tokens,
+                bot_id=bot_id,
+            )
+            cost = _usage_cost(model, usage, is_batch=is_batch)
+            metrics.record_cost(cost, provider="anthropic", model=model, bot_id=bot_id)
+        except Exception as e:
+            logger.warning(f"Failed to record metrics: {e}")
+
     def send_message(
         self,
         bot: "AnthropicBot",
@@ -462,43 +581,9 @@ class AnthropicMailbox(Mailbox):
 
             # Initialize client with timeout
             self.client = anthropic.Anthropic(api_key=api_key, timeout=timeout)
-            conversation: AnthropicNode = bot.conversation
-            tools: Optional[List[Dict[str, Any]]] = None
-            cc = cache_controller_for(bot)
-            if bot.tool_handler and bot.tool_handler.tools:
-                tools = bot.tool_handler.tools
-
-                # Remove any existing cache_control from all tools to avoid duplicates
-                for tool in tools:
-                    tool.pop("cache_control", None)
-
-                # Add cache_control to the last tool only
-                if cc.cache_tools:
-                    tools[-1]["cache_control"] = {"type": "ephemeral"}
-
-            with bot_step(bot, "build_messages"):
-                messages = cc.manage_cache_controls(conversation._build_messages())
-            # Build the create dictionary
-            create_dict: Dict[str, Any] = {
-                "model": bot.model_engine.value,
-                "max_tokens": bot.max_tokens,
-                "messages": messages,
-            }
+            create_dict = self.build_request(bot)
+            tools = create_dict.get("tools")
             bot_id = _metrics_bot_id(bot)
-
-            thinking = getattr(bot, "thinking", None)
-            thinking_on = thinking is not None and thinking.get("type") != "disabled"
-            # The API rejects a non-default temperature while thinking is on.
-            if bot.model_engine.supports_temperature and _sdk_accepts_temperature() and not thinking_on:
-                create_dict["temperature"] = bot.temperature
-
-            if bot.system_message:
-                create_dict["system"] = bot.system_message
-
-            if tools:
-                create_dict["tools"] = tools
-
-            _add_thinking_and_effort(create_dict, thinking, getattr(bot, "effort", None))
 
             if span:
                 span.set_attribute("message_count", len(create_dict["messages"]))
@@ -527,34 +612,7 @@ class AnthropicMailbox(Mailbox):
                             span.set_attribute("cache_read_input_tokens", response.usage.cache_read_input_tokens)
 
                     # Calculate and record cost and metrics
-                    if METRICS_AVAILABLE and hasattr(response, "usage"):
-                        try:
-                            # Extract cache tokens if present
-                            cache_creation_tokens = getattr(response.usage, "cache_creation_input_tokens", 0) or 0
-                            cache_read_tokens = getattr(response.usage, "cache_read_input_tokens", 0) or 0
-                            # usage.input_tokens is the uncached part only. Consumers add
-                            # cached_tokens on top (total = input + output + cached), so
-                            # recording cache tokens in both would count them twice.
-                            metrics.record_tokens(
-                                response.usage.input_tokens,
-                                response.usage.output_tokens,
-                                provider="anthropic",
-                                model=bot.model_engine.value,
-                                cached_tokens=cache_creation_tokens + cache_read_tokens,
-                                bot_id=bot_id,
-                            )
-                            # Calculate and record cost with separate cache token types
-                            cost = calculate_cost(
-                                provider="anthropic",
-                                model=bot.model_engine.value,
-                                input_tokens=response.usage.input_tokens,
-                                output_tokens=response.usage.output_tokens,
-                                cache_creation_tokens=cache_creation_tokens,
-                                cache_read_tokens=cache_read_tokens,
-                            )
-                            metrics.record_cost(cost, provider="anthropic", model=bot.model_engine.value, bot_id=bot_id)
-                        except Exception as e:
-                            logger.warning(f"Failed to record metrics: {e}")
+                    self._record_usage(bot, response)
 
                     # Record API call metrics
                     if METRICS_AVAILABLE:
