@@ -1184,6 +1184,40 @@ def _cleanup_temp_copy(bot: Bot, temp_file: Optional[str], original_filename: An
             pass
 
 
+def _path_and_nodes(node: ConversationNode) -> Tuple[List[ConversationNode], List[ConversationNode]]:
+    """The nodes from this one up to the root, and every node of its tree."""
+    path = [node]
+    while path[-1].parent is not None:
+        path.append(path[-1].parent)
+    nodes = [path[-1]]
+    for current in nodes:  # grows as it goes
+        nodes.extend(current.replies)
+    return path, nodes
+
+
+def _graft_new_replies(
+    before: Tuple[List[ConversationNode], List[ConversationNode]], original: Optional[ConversationNode]
+) -> None:
+    """Move the replies a branch added in its copy of the tree onto the original tree.
+
+    before is _path_and_nodes() of the copy of original, taken before the branch ran.
+    New replies are normally under the start node, but a tool that removes it
+    (remove_context) moves them up to a node above. They are not found by walking up from
+    the branch's last reply: how many nodes lie between that and the prompt depends on the
+    provider and on the tools used.
+    """
+    path, nodes = before
+    known = {id(node) for node in nodes}
+    for copied in path:
+        if original is None:
+            return
+        for reply in copied.replies:
+            if id(reply) not in known:
+                reply.parent = original
+                original.replies.append(reply)
+        original = original.parent
+
+
 def par_branch(
     bot: Bot, prompts: List[Prompt], callback: Optional[Callable[[List[Response], List[ResponseNode]], None]] = None
 ) -> Tuple[List[Response], List[ResponseNode]]:
@@ -1234,27 +1268,27 @@ def par_branch(
     try:
         temp_file = _save_temp_copy(bot)
 
-        def process_prompt(index: int, prompt: str) -> Tuple[int, Response, ResponseNode]:
+        def process_prompt(index: int, prompt: str) -> Tuple[int, Response, ResponseNode, Optional[Bot], Any]:
             try:
                 branch_bot = _load_temp_copy(temp_file, bot)
+                before = _path_and_nodes(branch_bot.conversation)
                 response = branch_bot.respond(prompt)
                 new_node = branch_bot.conversation
                 # Don't modify original_conversation here - do it after threads complete
-                # Just return the node so we can link it properly later
-                return index, response, new_node, branch_bot
+                # Just return the nodes so we can link them properly later
+                return index, response, new_node, branch_bot, before
             except Exception:
                 logger.exception("par_branch: branch %d failed", index)
-                return index, None, None, None
+                return index, None, None, None, None
 
         with ThreadPoolExecutor() as executor:
             futures = [executor.submit(process_prompt, i, prompt) for i, prompt in enumerate(prompts)]
             for future in as_completed(futures):
-                idx, response, new_node, branch_bot = future.result()
+                idx, response, new_node, branch_bot, before = future.result()
 
                 if new_node is not None:
-                    # Link the node to the original conversation after thread completes
-                    new_node.parent.parent = original_conversation
-                    original_conversation.replies.append(new_node.parent)
+                    # Link the branch to the original conversation after thread completes
+                    _graft_new_replies(before, original_conversation)
 
                     responses[idx] = response
                     # The response node, as branch() returns (not the prompt node above it)
@@ -1364,13 +1398,12 @@ def par_branch_while(
 
     def process_branch(
         index: int, initial_prompt: str, temp_file: str, stop_condition: Condition, continue_prompt: str, use_callback: bool
-    ) -> Tuple[int, Response, ResponseNode]:
+    ) -> Tuple[int, Response, ResponseNode, Optional[Bot], Any]:
         try:
             branch_bot = _load_temp_copy(temp_file, bot)
+            before = _path_and_nodes(branch_bot.conversation)
             _reset_condition_state(branch_bot)
-            first_response = branch_bot.respond(initial_prompt)
-            first_response_node = branch_bot.conversation
-            response = first_response
+            response = branch_bot.respond(initial_prompt)
 
             # Note: callback is not used in parallel execution to avoid pickling issues
             # Callbacks should be handled after parallel execution completes
@@ -1381,8 +1414,8 @@ def par_branch_while(
             # Return the final node after all iterations, not the first node
             final_node = branch_bot.conversation
 
-            # Return the first response node so we can link it properly later
-            return index, response, first_response_node, final_node, branch_bot
+            # Return where the branch started so we can link it properly later
+            return index, response, final_node, branch_bot, before
         except Exception:
             logger.exception("par_branch_while: branch %d failed", index)
             return index, None, None, None, None
@@ -1398,13 +1431,11 @@ def par_branch_while(
             for future in as_completed(futures):
                 result = future.result()
                 if len(result) == 5:
-                    idx, response, first_response_node, final_node, branch_bot = result
+                    idx, response, final_node, branch_bot, before = result
 
-                    if first_response_node is not None and final_node is not None:
-                        # Link the first node back to the original conversation
-                        first_response_node.parent.parent = original_conversation
-                        # And link the original conversation to the initial prompt node
-                        original_conversation.replies.append(first_response_node.parent)
+                    if final_node is not None:
+                        # Link the branch to the original conversation
+                        _graft_new_replies(before, original_conversation)
 
                         # Store the final response and its node, as branch_while() returns
                         responses[idx] = response

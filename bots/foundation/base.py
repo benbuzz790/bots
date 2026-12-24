@@ -349,7 +349,9 @@ class ConversationNode:
         for reply in self.replies:
             for result in reply.tool_results:
                 result_id = _result_id(result)
-                if result_id in call_ids and result_id not in held and result_id not in found:
+                if result_id in call_ids and result_id not in held:
+                    # The latest reply wins: an earlier one, added while the tool was still
+                    # running, holds only a stand-in.
                     found[result_id] = result
         return list(found.values())
 
@@ -395,7 +397,8 @@ class ConversationNode:
         """Add tool execution results to this node.
 
         Use when tool execution results are received and need to be recorded.
-        Automatically synchronizes results with sibling nodes.
+        Automatically synchronizes results with sibling nodes. A result replaces an
+        earlier one for the same call.
 
         Parameters:
             results (List[Dict[str, Any]]): List of tool result records to add
@@ -410,7 +413,8 @@ class ConversationNode:
             result_str = str(sorted(result.items()))
             return hashlib.md5(result_str.encode(), usedforsecurity=False).hexdigest()
 
-        existing_dict = {make_hash(r): r for r in self.tool_results}
+        new_ids = {_result_id(r) for r in results} - {None}
+        existing_dict = {make_hash(r): r for r in self.tool_results if _result_id(r) not in new_ids}
         new_dict = {make_hash(r): r for r in results}
         merged_dict = {**existing_dict, **new_dict}
         self.tool_results = list(merged_dict.values())
@@ -1198,6 +1202,20 @@ class ToolHandler(ABC):
                     break
             self._last_execution = execution
 
+    def _parse_request(
+        self, request: Dict[str, Any], index: int, recorded: Dict[int, Dict[str, Any]]
+    ) -> Tuple[Optional[str], Dict[str, Any]]:
+        """The request's tool name and arguments, or (None, {}) after recording an error result.
+
+        A model can send arguments that do not parse (OpenAI sends them as JSON text). That
+        fails this call only, so the other calls keep their results and the model can retry.
+        """
+        try:
+            return self.tool_name_and_input(request)
+        except Exception as e:
+            recorded[index] = self.generate_error_schema(request, f"Invalid arguments for a tool call: {e}")
+            return None, {}
+
     def _run_requests(self, requests: List[Dict[str, Any]], recorded: Dict[int, Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Run requests in order, storing each result in recorded[index] as it finishes.
 
@@ -1212,7 +1230,7 @@ class ToolHandler(ABC):
                 span.set_attribute("tool.count", len(requests))
                 try:
                     for index, request_schema in enumerate(requests):
-                        tool_name, input_kwargs = self.tool_name_and_input(request_schema)
+                        tool_name, input_kwargs = self._parse_request(request_schema, index, recorded)
                         if tool_name is None:
                             continue
 
@@ -1370,7 +1388,7 @@ class ToolHandler(ABC):
             # Non-tracing path
             try:
                 for index, request_schema in enumerate(requests):
-                    tool_name, input_kwargs = self.tool_name_and_input(request_schema)
+                    tool_name, input_kwargs = self._parse_request(request_schema, index, recorded)
                     if tool_name is None:
                         continue
 
@@ -3621,6 +3639,8 @@ class Bot(ABC):
                 logger.warning(f"Callback on_respond_start failed: {e}")
 
         try:
+            if role == "user":
+                self._answer_open_tool_calls()
             self.conversation = self.conversation._add_reply(content=prompt, role=role)
             if self.autosave:
                 self.save(f"{self.name}", quicksave=True)
@@ -3810,6 +3830,7 @@ class Bot(ABC):
         self.conversation = self.conversation._add_reply(content=text, role=role, **data)
         calls_node = self.conversation
         handler = self.tool_handler
+        requests = handler.requests
         try:
             calls_node._add_tool_calls(handler.requests)
 
@@ -3827,6 +3848,10 @@ class Bot(ABC):
                     handler.exec_requests()
             else:
                 handler.exec_requests()
+            # A tool that made this bot respond has replaced the requests with its own;
+            # conditions such as tool_not_used must see this turn's.
+            handler.requests = requests
+            self._leave_nested_replies(calls_node)
             # Inside the guard: Ctrl+C between the tools finishing and this line completing is
             # handled below. Results go to the cursor, which a tool may have moved on purpose
             # (remove_context can remove the calling node itself).
@@ -3834,6 +3859,44 @@ class Bot(ABC):
         except KeyboardInterrupt:
             self._store_interrupted_tool_results(calls_node)
             raise
+
+    def _leave_nested_replies(self, calls_node: ConversationNode) -> None:
+        """Return the cursor to calls_node if a tool made this bot respond.
+
+        Whatever is below calls_node when its tools have just run was added by them. Such an
+        exchange stays in the tree as a side branch, but the turn, and its tool results,
+        belong to calls_node. A cursor that a tool moved anywhere else is left alone.
+        """
+        node: Optional[ConversationNode] = self.conversation
+        while node is not None and node is not calls_node:
+            node = node.parent
+        if node is calls_node:
+            self.conversation = calls_node
+
+    def _answer_open_tool_calls(self) -> None:
+        """Give the current node's unanswered tool calls a stand-in result before a new prompt.
+
+        A tool that makes its own bot respond does so while its call is still open, and the
+        providers reject a request with an unanswered call. The real result replaces the
+        stand-in when the tool finishes.
+        """
+        node = self.conversation
+        if node.role != "assistant" or not node.tool_calls:
+            return
+        held = node.tool_results + node.pending_results + [r for reply in node.replies for r in reply.tool_results]
+        answered = {_result_id(result) for result in held}
+
+        def call_id(call: Any) -> Optional[str]:
+            # Gemini calls without an id carry a local one, which their results are stored under.
+            return (call.get("id") or call.get("local_id")) if isinstance(call, dict) else None
+
+        stand_ins = [
+            self.tool_handler.generate_response_schema(call, "[This tool's result is not available yet]")
+            for call in node.tool_calls
+            if call_id(call) and call_id(call) not in answered
+        ]
+        if stand_ins:
+            node._add_tool_results(stand_ins)
 
     def _store_interrupted_tool_results(self, calls_node: ConversationNode) -> None:
         """Answer every tool call on calls_node after Ctrl+C.
