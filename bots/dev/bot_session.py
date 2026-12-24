@@ -5,6 +5,7 @@ session management, and bot lifecycle internally. Designed to be used both by
 the CLI and programmatically by plugins like obsidian-vault-agent.
 """
 
+import datetime
 from typing import Callable, List, Optional
 
 # Import all the handlers and context from CLI
@@ -23,6 +24,27 @@ from bots.flows import functional_prompts as fp
 from bots.foundation.anthropic_bots import AnthropicBot
 from bots.foundation.base import Bot, Engines
 from bots.utils.interrupt_handler import run_interruptible
+
+INSTANTIATION_DATE_PREFIX = "Instantiation date:"
+
+
+def add_instantiation_date(bot: Bot, today: Optional[datetime.date] = None) -> None:
+    """Add the instantiation date to the system message of a bot.
+
+    Append a line that starts with "Instantiation date:" and has an ISO 8601 date
+    (YYYY-MM-DD). If the system message is empty or not set, the line becomes the system
+    message. If not, the line goes on a new line after the existing text. If the system
+    message already has "Instantiation date:", the function does not change the bot.
+
+    Args:
+        bot: The bot to change. The function calls its set_system_message method to
+            update the system message.
+        today: The date to write in the line. The default is the current local date.
+    """
+    if INSTANTIATION_DATE_PREFIX in (bot.system_message or ""):
+        return
+    line = f"{INSTANTIATION_DATE_PREFIX} {(today or datetime.date.today()).isoformat()}"
+    bot.set_system_message(f"{bot.system_message}\n{line}" if bot.system_message else line)
 
 
 def make_bot_interruptible(bot: Bot) -> None:
@@ -391,6 +413,7 @@ class BotSession:
             temperature=self.context.config.temperature,
         )
         self.context.bot_instance = bot
+        add_instantiation_date(bot)
 
         # Import and add tools
         from bots.tools.code_tools import view, view_dir

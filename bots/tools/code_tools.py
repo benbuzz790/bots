@@ -89,30 +89,34 @@ def view(
 
 @toolify()
 def view_dir(start_path: str = ".", output_file=None, target_extensions: str = "['py', 'txt', 'md']", max_lines: int = 500):
-    """
-    Creates a summary of the directory structure starting from the given path, writing only files
-    with specified extensions and showing venv directories without their contents.
-    Parameters:
-    - start_path (str): The root directory to start scanning from.
-    - output_file (str): The name of the file to optionally write the directory structure to.
-    - target_extensions (str): String representation of a list of file extensions (e.g. "['py', 'txt']").
-    - max_lines (int): Maximum number of lines in output. If exceeded, deepest levels are truncated. Default 500.
+    """List the directory tree for files that have chosen extensions.
+
+    Show only directories that contain a matching file at any depth. Extensions are
+    matched without regard to case. If the listing is longer than max_lines, the function
+    removes the deepest levels until it fits and puts "..." under each directory that
+    has hidden entries. If it still does not fit, a short "Project too large" message is
+    returned instead. A directory that is a virtual environment is listed, but its
+    contents are not.
+
+    Args:
+        start_path: Root directory to scan. The default is the current directory.
+        output_file: Path of a file to also write the listing to. An existing file is
+            overwritten. By default, no file is written.
+        target_extensions: String that holds a list of file extensions, for example
+            "['py', 'txt']". A leading dot is optional. The default is "['py', 'txt',
+            'md']".
+        max_lines: Maximum number of lines in the listing. Use a positive integer. The
+            default is 500.
+
     Returns:
-    str: A formatted string containing the directory structure, with each directory and file properly indented.
-    Example output:
-    my_project/
-        venv/
-        module1/
-            script.py
-            README.md
-        module2/
-            utils.py
-    cost: low
+        The directory tree as text, with four spaces of indentation for each level.
     """
     if max_lines:
         max_lines = int(max_lines)
     extensions_list = [ext.strip().strip("'\"") for ext in target_extensions.strip("[]").split(",")]
     extensions_list = ["." + ext if not ext.startswith(".") else ext for ext in extensions_list]
+    # Match extensions without regard to case, so README.MD counts as .md (#243)
+    extensions = tuple(ext.lower() for ext in extensions_list)
     # First pass: collect all directory entries with their levels and paths
     dir_entries = []
     max_level = 0
@@ -128,7 +132,7 @@ def view_dir(start_path: str = ".", output_file=None, target_extensions: str = "
             continue
         has_relevant_files = False
         for _, _, fs in os.walk(root):
-            if any((f.endswith(tuple(extensions_list)) for f in fs)):
+            if any((f.lower().endswith(extensions) for f in fs)):
                 has_relevant_files = True
                 break
         if has_relevant_files:
@@ -136,7 +140,7 @@ def view_dir(start_path: str = ".", output_file=None, target_extensions: str = "
             max_level = max(max_level, level)
             subindent = "    " * (level + 1)
             for file in files:
-                if file.endswith(tuple(extensions_list)):
+                if file.lower().endswith(extensions):
                     dir_entries.append((level + 1, f"{subindent}{file}", os.path.join(root, file)))
                     max_level = max(max_level, level + 1)
     # Second pass: apply length limiting by progressively removing deeper levels
