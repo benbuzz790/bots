@@ -115,7 +115,16 @@ class _Gemini(_Provider):
         return messages, types.GenerateContentResponse(candidates=[types.Candidate(content=content)])
 
 
-@pytest.fixture(params=[_Anthropic, _OpenAI, _Gemini], ids=["anthropic", "openai", "gemini"])
+class _GeminiWithoutIds(_Gemini):
+    """Gemini often sends function calls that have no id."""
+
+    def new_id(self):
+        return None
+
+
+@pytest.fixture(
+    params=[_Anthropic, _OpenAI, _Gemini, _GeminiWithoutIds], ids=["anthropic", "openai", "gemini", "gemini_no_ids"]
+)
 def api(request, monkeypatch):
     return _install(request.param(), monkeypatch)
 
@@ -322,3 +331,68 @@ def test_branch_self_with_llm_judge_does_not_break_the_conversation(anthropic_ap
     assert fp.conditions.tool_used(bot)
     bot.respond("next")
     assert "Successfully completed 2/2" in str(anthropic_api.sent[-1])
+
+
+def test_a_later_branch_gets_the_real_result_not_the_stand_in(api):
+    bot = api.bot()
+    bot.add_tools(ask_again)
+    bot.respond("use ask_again")
+    turn = bot.conversation
+    for prompt in ("first branch", "second branch"):
+        bot.conversation = turn
+        bot.respond(prompt)
+        assert "heard: re: nested" in str(api.sent[-1])
+        assert "not available yet" not in str(api.sent[-1])
+
+
+def test_unreadable_arguments_become_an_error_result(monkeypatch):
+    """OpenAI sends arguments as JSON text, which the model can get wrong."""
+    api = _install(_OpenAI(), monkeypatch)
+    answer = api.answer
+
+    def break_second_call(bot):
+        messages, response = answer(bot)
+        for call in (response.choices[0].message.tool_calls or [])[1:]:
+            call.function.arguments = "{not json"
+        return messages, response
+
+    monkeypatch.setattr(api, "answer", break_second_call)
+    bot = api.bot()
+    bot.add_tools(ask_again, plain)
+    assert bot.respond("use ask_again+plain") == "done"
+    sent = str(api.sent[-1])
+    assert "heard: re: nested" in sent and "Invalid arguments for a tool call" in sent
+    assert "not available yet" not in sent
+
+
+@pytest.mark.parametrize(
+    "flow",
+    [fp.par_branch, lambda bot, prompts: fp.par_branch_while(bot, prompts, stop_condition=lambda b: True)],
+    ids=["par_branch", "par_branch_while"],
+)
+def test_parallel_branch_stays_linked_when_a_tool_removes_its_start(anthropic_api, flow):
+    def drop_start(_bot=None) -> str:
+        """Remove the exchange before this turn, the way remove_context does."""
+        calls = _bot.conversation
+        prompt = calls.parent
+        start = prompt.parent
+        above = start.parent
+        for kept in [calls, *start.replies[0].replies]:  # the second is a branch from before
+            kept.parent = above
+            above.replies.append(kept)
+        above.replies.remove(start)
+        start.replies.clear()
+        prompt.replies.clear()
+        return "dropped"
+
+    bot = anthropic_api.bot()
+    bot.add_tools(drop_start)
+    bot.respond("before")
+    start = bot.conversation
+    bot.respond("older branch")
+    bot.conversation = start
+    (response,), (node,) = flow(bot, ["use drop_start"])
+    assert response == node.content == "using"
+    assert node.parent is start.parent
+    assert start.parent.replies == [start, node]
+    _check_links(start._find_root())

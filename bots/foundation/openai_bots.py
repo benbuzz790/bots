@@ -526,7 +526,8 @@ class OpenAIMailbox(Mailbox):
             # Re-extract every round: the handler is cleared after each one.
             bot.tool_handler.extract_requests(response)
             bot.conversation = bot.conversation._add_reply(role="assistant", content=message.content or "~")
-            # Results belong on the node that holds these calls, also if a tool moves the cursor.
+            # Results go to the node that holds these calls, unless a tool moved the cursor
+            # away from it on purpose (see Bot._reply_and_run_tools).
             calling_node = bot.conversation
             try:
                 calling_node._add_tool_calls(calls=bot.tool_handler.requests)

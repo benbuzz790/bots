@@ -349,7 +349,9 @@ class ConversationNode:
         for reply in self.replies:
             for result in reply.tool_results:
                 result_id = _result_id(result)
-                if result_id in call_ids and result_id not in held and result_id not in found:
+                if result_id in call_ids and result_id not in held:
+                    # The latest reply wins: an earlier one, added while the tool was still
+                    # running, holds only a stand-in.
                     found[result_id] = result
         return list(found.values())
 
@@ -1200,6 +1202,20 @@ class ToolHandler(ABC):
                     break
             self._last_execution = execution
 
+    def _parse_request(
+        self, request: Dict[str, Any], index: int, recorded: Dict[int, Dict[str, Any]]
+    ) -> Tuple[Optional[str], Dict[str, Any]]:
+        """The request's tool name and arguments, or (None, {}) after recording an error result.
+
+        A model can send arguments that do not parse (OpenAI sends them as JSON text). That
+        fails this call only, so the other calls keep their results and the model can retry.
+        """
+        try:
+            return self.tool_name_and_input(request)
+        except Exception as e:
+            recorded[index] = self.generate_error_schema(request, f"Invalid arguments for a tool call: {e}")
+            return None, {}
+
     def _run_requests(self, requests: List[Dict[str, Any]], recorded: Dict[int, Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Run requests in order, storing each result in recorded[index] as it finishes.
 
@@ -1214,7 +1230,7 @@ class ToolHandler(ABC):
                 span.set_attribute("tool.count", len(requests))
                 try:
                     for index, request_schema in enumerate(requests):
-                        tool_name, input_kwargs = self.tool_name_and_input(request_schema)
+                        tool_name, input_kwargs = self._parse_request(request_schema, index, recorded)
                         if tool_name is None:
                             continue
 
@@ -1372,7 +1388,7 @@ class ToolHandler(ABC):
             # Non-tracing path
             try:
                 for index, request_schema in enumerate(requests):
-                    tool_name, input_kwargs = self.tool_name_and_input(request_schema)
+                    tool_name, input_kwargs = self._parse_request(request_schema, index, recorded)
                     if tool_name is None:
                         continue
 
@@ -3869,10 +3885,15 @@ class Bot(ABC):
             return
         held = node.tool_results + node.pending_results + [r for reply in node.replies for r in reply.tool_results]
         answered = {_result_id(result) for result in held}
+
+        def call_id(call: Any) -> Optional[str]:
+            # Gemini calls without an id carry a local one, which their results are stored under.
+            return (call.get("id") or call.get("local_id")) if isinstance(call, dict) else None
+
         stand_ins = [
             self.tool_handler.generate_response_schema(call, "[This tool's result is not available yet]")
             for call in node.tool_calls
-            if isinstance(call, dict) and call.get("id") and call["id"] not in answered
+            if call_id(call) and call_id(call) not in answered
         ]
         if stand_ins:
             node._add_tool_results(stand_ins)
