@@ -125,6 +125,7 @@ def test_par_branch_shows_metrics_of_each_branch_copy(shown, monkeypatch):
 
     def load_copy(temp_file, source_bot):
         copy = FakeBot([next(usages)])
+        copy.conversation = SimpleNamespace(replies=[])
         base_respond = copy.respond
 
         def respond(prompt, role="user"):

@@ -475,6 +475,7 @@ class GeminiMailbox(Mailbox):
                 # Runs the tools and stores a result for every call, whenever Ctrl+C arrives
                 # (during a tool, or after the tools but before the results are stored).
                 handler.exec_requests_for(calling_node)
+                bot._leave_nested_replies(calling_node)
             except KeyboardInterrupt:
                 handler.store_interrupted_results(calling_node)
                 raise

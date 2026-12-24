@@ -531,6 +531,7 @@ class OpenAIMailbox(Mailbox):
             try:
                 calling_node._add_tool_calls(calls=bot.tool_handler.requests)
                 results = bot.tool_handler.exec_requests()
+                bot._leave_nested_replies(calling_node)
                 # Still inside the guard: Ctrl+C after the tools finished but before the results
                 # are stored is handled below, so every tool call keeps a result.
                 bot.conversation._add_tool_results(results=results)

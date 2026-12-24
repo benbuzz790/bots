@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- A tool can now make its own bot respond (`_bot.respond(...)`, or a functional prompt run on `_bot`). Before, the bot's cursor stayed on the nested exchange, so flows returned the wrong reply and the tool's result was stored where no call matched it:
+  - `branch_self` with `recombine="llm_judge"` left a conversation in which every later message was rejected with a 400.
+  - A nested `respond` was itself rejected, because the outer tool call had no result yet. It now gets a stand-in until the tool finishes.
+  - Loops such as `prompt_while` stopped early, because the nested reply hid that a tool was used.
+- `par_branch` and `par_branch_while` keep the prompt in the tree when an OpenAI or Gemini bot uses a tool in a branch.
 - Added Claude Sonnet 5.6 and Opus 5.6. `CLAUDE_SONNET_LATEST` failed once the API listed Sonnet 5.6, because the registry did not have it. Bots on that shortcut now use Sonnet 5.6, whose thinking cannot be turned off and whose default effort is `medium`, not `high`; pass `effort="high"` to keep the old level.
 - Editing a conversation (`remove_context`, a changed system prompt, added tools) works on models that reject thinking blocks from before the edit: the request is resent with those blocks dropped.
 - `AnthropicBot` takes `thinking` and `effort` (sent as `output_config.effort`), left out of the request when unset and saved with the bot. Thinking blocks in a reply are now sent back on the next request (#275).
